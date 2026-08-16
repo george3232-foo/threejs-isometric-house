@@ -6,12 +6,46 @@
 <style>
   html, body { margin: 0; padding: 0; overflow: hidden; background: #f6efe6; }
   canvas { display: block; }
-  #hud { position: fixed; left: 10px; bottom: 8px; font: 11px/1.5 ui-monospace, monospace;
-         color: #6b5b4b; white-space: pre; pointer-events: none; }
+  /* the only chrome on the page: mute + day/night toggles. A page that makes
+     sound owes you a way to stop it, and autoplay policy needs a gesture to
+     start it anyway. */
+  #snd, #lit, #cmt { position: fixed; bottom: 14px; width: 34px; height: 34px; padding: 0;
+         border: 1px solid rgba(107,91,75,0.30); border-radius: 50%; color: #6b5b4b;
+         background: rgba(255,255,255,0.78); box-shadow: 0 1px 4px rgba(107,91,75,0.22);
+         font: 15px/32px ui-monospace, monospace; text-align: center; cursor: pointer;
+         transition: background .2s, box-shadow .2s, color .2s; }
+  #snd { right: 14px; }
+  #lit { right: 55px; }
+  #cmt { right: 96px; }
+  #snd:hover, #snd:focus-visible,
+  #lit:hover, #lit:focus-visible,
+  #cmt:hover, #cmt:focus-visible { background: #fff; box-shadow: 0 2px 7px rgba(107,91,75,0.34); outline: none; }
+  #snd.off { color: #a4907c; text-decoration: line-through; animation: sndPulse 2.6s ease-in-out infinite; }
+  /* the comet button is a one-shot: dead while the strike plays out, then it
+     flips to a rebuild control, because otherwise the only way back to an
+     intact house is a page reload. */
+  #cmt:disabled { cursor: default; color: #c0b3a5; box-shadow: none; }
+  #cmt.ruin { color: #a8452c; }
+  /* night: invert the chrome so it stays legible against the dark sky */
+  #lit.night, #snd.night, #cmt.night { background: rgba(16,24,48,0.72); border-color: rgba(190,210,240,0.34);
+                           color: #dce8f5; box-shadow: 0 1px 5px rgba(0,0,0,0.45); }
+  #lit.night:hover, #lit.night:focus-visible,
+  #snd.night:hover, #snd.night:focus-visible,
+  #cmt.night:hover, #cmt.night:focus-visible { background: rgba(26,39,68,0.92); }
+  #snd.night.off { color: #7f8ca8; }
+  #cmt.night:disabled { color: #63718c; box-shadow: none; }
+  #cmt.night.ruin { color: #ff9a72; }
+  @keyframes sndPulse { 0%, 100% { box-shadow: 0 1px 4px rgba(107,91,75,0.22) }
+                        50%      { box-shadow: 0 1px 4px rgba(107,91,75,0.22), 0 0 0 5px rgba(107,91,75,0.10) } }
 </style>
 </head>
 <body>
-<div id="hud"></div>
+<button id="cmt" aria-label="Summon a comet strike on the house"
+        title="Summon a comet (or press C)">&#9732;</button>
+<button id="lit" aria-label="Toggle day / night lighting" aria-pressed="false"
+        title="Daytime — click (or press N) for night">☀</button>
+<button id="snd" class="off" aria-label="Toggle ambient music" aria-pressed="false"
+        title="Music off — click to play">♪</button>
 
 <!-- NOTE: upgraded from r128 -> 0.180.0.
      r128's MeshPhysicalMaterial has NO `ior` and NO `thickness` (verified), so section 3's
@@ -58,6 +92,79 @@ const DOOR_W = 0.95, DOOR_Y0 = FOUND_H, DOOR_Y1 = 2.05;
 const GROUND_R = 5.72, GROUND_ROT = Math.PI / 6;
 const CH_X = -1.05, CH_Z = 0.60, CH_S = 0.60;     // chimney centre + footprint
 
+// river (§9/§10): a natural stream. This diorama is a slice out of a bigger
+// world, so the stream is CUT by the island's edges at both ends — no portals,
+// no end walls, nothing that would read as a built channel.
+const RV_A    = 4.9;                   // centreline spans x = -RV_A .. +RV_A (past the island)
+const RV_LVL  = -0.10;                 // water surface
+const RV_DEEP = -0.27;                 // thalweg; must stay above the dirt drum top (-0.30)
+const BR_S    = 0.617;                 // footbridge station along the reach (x = +1.15)
+
+// Reach shape, as plain functions so §6/§9 ordering can never bite (hoisted).
+// Meander, width and thalweg drift are all analytic: the bank line the deck is
+// cut along and the bank line the bed is built from are then the same curve.
+function rvCentre(x) { return -3.82 + 0.26 * Math.sin(0.68 * x + 0.5) + 0.11 * Math.sin(1.7 * x - 1.2); }
+function rvHalf(x)   { return 0.62 + 0.12 * Math.sin(1.1 * x + 2.0) + 0.05 * Math.sin(3.3 * x - 0.7); }
+function rvShift(x)  { return 0.26 * Math.sin(0.68 * x + 0.5); }   // deep channel rides the bend
+
+/* --- lighting tunables (§11 reads these; nothing else does) ----------------
+   EXPOSURE NOTE: this scene has no tone mapping and its daylight rig is roughly
+   2.5x the brightness the day/night brief assumes (day ambient 1.55 / sun 2.75,
+   not 0.5 / 1.2). Night intensities below are the brief's numbers scaled by the
+   same factor, so the day:night RATIO matches the reference mood instead of
+   going pitch black. Each one carries the unscaled brief value in a comment.
+
+   NIGHT CALIBRATION: every value marked (ref) was measured off
+   night_time_house_lighting_reference.jpg rather than guessed — region means
+   converted to linear, divided by this scene's known material albedos to
+   recover the irradiance the reference is actually lit by. Notes give the
+   sampled sRGB so the fit can be rechecked or re-aimed at a new reference. */
+const LIT_SKY_D    = [0x9fd2f0, 0xe6f6ff];  // day  sky: bottom -> top of frame
+const LIT_SKY_N    = [0x0a2c53, 0x010410];  // (ref) screen-bottom #0d2b4f, top #01040f
+const LIT_FOG_D    = 0.0000;                // day fog is off, but the object stays (no recompile)
+const LIT_FOG_N    = 0.0120;                // (ref) brief wanted 0.035, but the reference's
+                                            // plinth reads #0d0c0e and its far hills are
+                                            // BRIGHTER than the sky -> it has almost no haze
+const LIT_FOGCOL_D = 0x9fd2f0;              // day: matches the sky base, as before
+const LIT_FOGCOL_N = 0x060f1e;              // (ref) near-black, NOT the sky blue: fog tinted
+                                            // with sky.lo turned the dark plinth navy
+const LIT_AMB_D    = [0xfff2e0, 1.55];      // [colour, intensity]
+const LIT_AMB_N    = [0x1a2440, 0.26];      // brief 0.08 x3.1  -> keeps unlit faces off pure black
+const LIT_KEY_D    = [0xffe9cc, 2.75];      // sun
+const LIT_KEY_N    = [0x46578f, 0.46];      // (ref) moon; solved from the stone path's
+                                            // #171a25 over a known 0xc3b49a albedo. brief 0.15
+const LIT_FILL_D   = [0x9dc0ff, 0.85];
+const LIT_FILL_N   = [0x2a3c66, 0.16];
+const LIT_KEY_DIR_D = [0.62, 0.72, 0.32];   // ~35 deg elevation raking sun
+const LIT_KEY_DIR_N = [0.414, 0.883, -0.220];
+                                            // (ref) 62 deg elevation, azimuth -28 deg. High and
+                                            // to screen RIGHT: lights the +X gable, leaves the
+                                            // camera-facing roof slope and front wall dark, which
+                                            // is exactly the reference's read. Unit-normalised in §11.
+const LIT_WIN_EM   = [0xffaa44, 1.20];      // window emissive colour + night intensity (brief's)
+// window spill: colour, intensity, cutoff distance, decay, standoff from the wall.
+// (ref) The reference's warm pool around a pane, measured as R-B tint in units of
+// pane width: +12 at 1.0-1.4 paneW, peaking +15 at 1.9-2.5, +11 at 3.2-4.2, and
+// COOL by 5.5 -- a broad, gentle, near-isotropic wash that dies at ~4.5 paneW
+// (= 2.8 world units at WIN_W 0.62), not a hot spot. That shape is what STANDOFF
+// buys: a point light 0.10 off the wall is 1/0.1^1.7 = 50x at the pane and 0.6x
+// one unit away, a 77:1 hot spot. At 0.55 off it reads 2.2 : 0.56 : 0.27 across
+// the same span, which is the reference's falloff. DECAY 1.3 (not the 1.7 of a
+// bare bulb) keeps the tail alive out to the cutoff.
+const LIT_WIN_PT   = [0xffaa44, 1.70, 3.4, 1.3, 0.55];
+const LIT_HEAD     = [0xfff0d0, 2.20, 0.62];// headlamp spot: colour, intensity, cone half-angle
+const LIT_MOON_R   = 0.40;                  // (ref) disc is 6.5% of frame height -> r = 0.065*12.4/2
+const LIT_MOON_COL = 0xc6e4fb;              // (ref) disc mean #bee1fa, with limb darkening
+const LIT_MOON_SCR = 0.74;                  // (ref) disc centre sits at 0.74 of half-frame-height
+const LIT_GLOW     = [0x6fa8e8, 0.55, 7.2]; // (ref) halo colour / opacity / sprite width in moon
+                                            // radii. Halo dies at 3.6x the disc radius, and it is
+                                            // far BLUER than the disc: it is scattered sky, not lamp
+const LIT_CLOUD_COL = 0x1e3a68;             // (ref) cloud #0f2951 over sky #04132d at ~0.5 alpha
+const LIT_STARS    = 200;                   // star count in the camera-space slab (brief: 300-500
+                                            // on a world sphere, of which an ortho camera saw ~5)
+const LIT_SKY_R    = 60;                    // sky shell radius
+const LIT_FADE     = 1.5;                   // default transition seconds
+
 /* ==========================================================================
    1. RENDERER / CAMERA
    ========================================================================== */
@@ -77,6 +184,28 @@ renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;          // spec §9
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 document.body.appendChild(renderer.domElement);
+
+/* --- comet strike tunables (§13 reads these; nothing else does) ------------
+   FX_DIST is in world units measured back along the fall line from the impact
+   point, and the frustum is only viewSize (6.2) half-tall, so anything past
+   ~7 starts off-screen: at 9.6 the comet spends its first third of a second
+   above the top edge, which is what makes it read as arriving rather than
+   fading in. The fall is quadratic in time (see FX_EASE), so that same 9.6
+   also sets the terminal speed at 2*9.6/FX_FALL. */
+const FX_DIST   = 9.6;                    // launch distance back along the fall line
+const FX_LEAN   = 0.34;                   // screen-space rightward lean of the fall (0 = dead vertical)
+const FX_FALL   = 1.45;                   // seconds from summon to impact
+const FX_EASE   = 2.0;                    // u^FX_EASE along the path: 2 = constant acceleration
+const FX_HIT    = [0, 1.5, 0];            // burst centre, diorama space (house sits on the spin axis)
+const FX_HEAD_R = 0.30;                   // comet nucleus radius
+const FX_FLASH  = [0xffd9a0, 90, 0.30];   // impact flash: colour, peak intensity, decay seconds
+const FX_FIRE_L = [0xff7a26, 5.2, 4.6];   // fire light: colour, peak intensity, cutoff distance
+const FX_BURN   = 6.5;                    // seconds of full fire before it drops to a smoulder
+const FX_SMOULD = 0.22;                   // fraction of full fire that never goes out
+const FX_DEBRIS = [38, 30, 18];           // piece counts: terracotta, stucco, timber
+const FX_G      = 15.0;                   // debris gravity (world units / s^2)
+const FX_BOUNCE = 0.32;                   // vertical restitution per ground hit
+const FX_SCORCH = 2.35;                   // radius of the burn mark left on the ground
 
 /* ==========================================================================
    2. MATERIALS  (spec §8 — per-part roughness / metalness tuning)
@@ -151,7 +280,7 @@ function bake(root) {
   const victims = [];
 
   root.traverse(o => {
-    if (!o.isMesh || o.isInstancedMesh) return;
+    if (!o.isMesh || o.isInstancedMesh || o.userData.baked) return;
     let g = o.geometry.index ? o.geometry.toNonIndexed() : o.geometry.clone();
     for (const name of Object.keys(g.attributes)) if (!KEEP_ATTR.includes(name)) g.deleteAttribute(name);
     if (!g.attributes.uv) g.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(g.attributes.position.count * 2), 2));
@@ -173,6 +302,7 @@ function bake(root) {
     geos.forEach(g => g.dispose());
     const mesh = new THREE.Mesh(merged, material);
     mesh.name = 'baked:' + (material.name || material.uuid.slice(0, 6));
+    mesh.userData.baked = true;              // a later bake() pass must not re-merge this
     mesh.castShadow    = !material.userData.noCast;
     mesh.receiveShadow = true;
     root.add(mesh);
@@ -696,6 +826,8 @@ const smokeMat = new THREE.ShaderMaterial({
 const smoke = new THREE.Points(smokeGeo, smokeMat);
 smoke.name = 'smoke'; smoke.frustumCulled = false;
 const SMOKE_ORIGIN = new THREE.Vector3(CH_X, CH_Y1 + 0.46, CH_Z);
+// per-particle alpha gain, as an object so §11's generic tween can lerp `.value`
+const smokeGain = { value: 0.55 };
 
 function updateSmoke(dt) {
   for (let i = 0; i < SMOKE_N; i++) {
@@ -707,7 +839,7 @@ function updateSmoke(dt) {
     sPos[i*3 + 1] = SMOKE_ORIGIN.y + t * 1.75;
     sPos[i*3 + 2] = SMOKE_ORIGIN.z + Math.cos(sSeed[i] + t * 4.2) * 0.14 * t + t * 0.16;
     sSize[i]  = 0.09 + t * 0.30;
-    sAlpha[i] = Math.sin(Math.min(t / 0.18, 1) * Math.PI / 2) * (1 - t) * 0.55;
+    sAlpha[i] = Math.sin(Math.min(t / 0.18, 1) * Math.PI / 2) * (1 - t) * smokeGain.value;
   }
   smokeGeo.attributes.position.needsUpdate = true;
   smokeGeo.attributes.aSize.needsUpdate = true;
@@ -718,9 +850,9 @@ function updateSmoke(dt) {
    SECTION 6 — GROUND / BASE
    hex platform with a bevelled top edge + instanced cobble path + scatter
    ========================================================================== */
-put(land, new THREE.CylinderGeometry(GROUND_R, GROUND_R - 0.10, 0.10, 6), M.grassTop, 0, -0.05, 0, 0, GROUND_ROT, 0)
-  .name = 'groundBevel';                                            // chamfered top edge
-put(land, new THREE.CylinderGeometry(GROUND_R + 0.14, GROUND_R + 0.14, 0.20, 6), M.grassTop, 0, -0.20, 0, 0, GROUND_ROT, 0);
+// The grass deck is built in §9, not here: its outline is defined by the river
+// bank, so the two have to come out of the same curve. Only the sub-strata
+// drums live here — the river bed bottoms out at -0.27, above the dirt at -0.30.
 put(land, new THREE.CylinderGeometry(GROUND_R + 0.14, GROUND_R - 0.45, 1.05, 6), M.dirt, 0, -0.825, 0, 0, GROUND_ROT, 0);
 put(land, new THREE.CylinderGeometry(GROUND_R - 0.45, GROUND_R - 1.35, 0.55, 6), M.stoneDk, 0, -1.60, 0, 0, GROUND_ROT, 0);
 
@@ -799,7 +931,7 @@ const rockGeo = new THREE.IcosahedronGeometry(0.17, 0);
 /* ==========================================================================
    SECTION 7 — VEGETATION
    ========================================================================== */
-const tree = new THREE.Group(); tree.name = 'tree'; tree.position.set(-3.45, 0, -2.15); land.add(tree);
+const tree = new THREE.Group(); tree.name = 'tree'; tree.position.set(-3.45, 0, -1.60); land.add(tree);
 put(tree, new THREE.CylinderGeometry(0.13, 0.24, 1.15, 6), M.trunk, 0, 0.575, 0);      // tapered: top < bottom
 put(tree, new THREE.CylinderGeometry(0.06, 0.11, 0.55, 5), M.trunk, 0.22, 1.20, 0.05, 0, 0, -0.6);
 [[0.95, -0.12, 1.80,  0.05], [0.74, 0.56, 2.20, -0.22], [0.64, -0.46, 2.42, 0.16]].forEach(([r, ox, oy, oz], i) => {
@@ -1055,44 +1187,1568 @@ put(car, new THREE.CylinderGeometry(0.010, 0.006, 0.28, 5), M.rubber, -0.560, 0.
   .name = 'antenna';
 
 /* ==========================================================================
+   SECTION 9 — RIVER  (natural stream: sloped earth banks, no quays, no ends)
+   The grass deck is cut into TWO polygons whose shared inner edges are the two
+   bank lines, so the water sits in real ground rather than a tank. Bed and banks
+   are one lofted ribbon from the bank top down through the water line to the
+   thalweg. Every column of that ribbon — and of the water surface in §10 — is
+   clipped in its own parameter to the island outline, so both simply stop on the
+   cut face of the diorama: the stream runs in from off-model and out again.
+   ========================================================================== */
+const river = new THREE.Group(); river.name = 'river'; land.add(river);
+const HEXP = [...Array(6)].map((_, i) => hexVert(i, GROUND_R + 0.14));
+
+/** island containment (the hex outline is convex and wound clockwise in x-z) */
+function inIsland(x, z) {
+  for (let i = 0; i < 6; i++) {
+    const a = HEXP[i], b = HEXP[(i + 1) % 6];
+    if ((b.x - a.x) * (z - a.z) - (b.z - a.z) * (x - a.x) > 0) return false;
+  }
+  return true;
+}
+/** first hit of segment a->b on the island outline, with the edge index */
+function segHex(a, b) {
+  for (let e = 0; e < 6; e++) {
+    const p = HEXP[e], q = HEXP[(e + 1) % 6];
+    const ax = b.x - a.x, az = b.z - a.z, bx = q.x - p.x, bz = q.z - p.z;
+    const den = ax * bz - az * bx;
+    if (Math.abs(den) < 1e-12) continue;
+    const t = ((p.x - a.x) * bz - (p.z - a.z) * bx) / den;
+    const u = ((p.x - a.x) * az - (p.z - a.z) * ax) / den;
+    if (t >= -1e-9 && t <= 1 + 1e-9 && u >= -1e-9 && u <= 1 + 1e-9)
+      return { p: new THREE.Vector3(a.x + ax * t, 0, a.z + az * t), e };
+  }
+  return null;
+}
+/** world point at (s along the reach, q across in bank-top half-widths) */
+function riverPt(s, q) {
+  const x = -RV_A + s * 2 * RV_A, h = 1e-3;
+  const dz = (rvCentre(x + h) - rvCentre(x - h)) / (2 * h);
+  const l = Math.hypot(1, dz), w = rvHalf(x) * q;         // q > 0 = left/north bank
+  return new THREE.Vector3(x - dz / l * w, 0, rvCentre(x) + w / l);
+}
+/** bed profile: parabola-ish bowl whose deep line drifts with rvShift */
+const bedY = (q, sh) => {
+  if (Math.abs(q) >= 1) return -0.05;                     // buried under the deck
+  const u = Math.min(Math.abs(q - sh) / (1 - Math.abs(sh)), 1);
+  return -0.02 + (RV_DEEP + 0.02) * Math.pow(1 - u * u, 1.15);
+};
+const WET = Math.sqrt(1 - Math.pow((RV_LVL + 0.02) / (RV_DEEP + 0.02), 1 / 1.15));
+const wetSpan = sh => { const d = WET * (1 - Math.abs(sh)); return [sh - d, sh + d]; };
+
+/** s-range for which (s, q) is still on the island, by bisection from both ends */
+function sSpan(inside) {
+  const bis = (out, is) => { for (let k = 0; k < 24; k++) { const m = (out + is) / 2; inside(m) ? is = m : out = m; } return is; };
+  return [bis(0, 0.5), bis(1, 0.5)];
+}
+const clampS = (s, sp) => Math.min(Math.max(s, sp[0]), sp[1]);
+
+/* 9a. the two grass polygons: bank line in, island outline back round */
+function deckPolygon(side, dir) {
+  const P = [];
+  for (let i = 0; i <= 96; i++) P.push(riverPt(i / 96, side));
+  let A, B, eA, eB, i0 = 0, i1 = P.length - 1;
+  for (let i = 0; i < P.length - 1; i++) {
+    const a = inIsland(P[i].x, P[i].z), b = inIsland(P[i + 1].x, P[i + 1].z);
+    if (!a && b) { const c = segHex(P[i], P[i + 1]); A = c.p; eA = c.e; i0 = i + 1; }
+    if (a && !b) { const c = segHex(P[i], P[i + 1]); B = c.p; eB = c.e; i1 = i; }
+  }
+  const walk = [];                                   // outline vertices from B round to A
+  const from = dir > 0 ? (eB + 1) % 6 : eB;
+  const to   = dir > 0 ? eA : (eA + 1) % 6;
+  for (let i = from; ; i = (i + dir + 6) % 6) { walk.push(HEXP[i]); if (i === to) break; }
+  return [A, ...P.slice(i0, i1 + 1), B, ...walk];
+}
+for (const [side, dir, name] of [[1, -1, 'deckNorth'], [-1, 1, 'deckSouth']]) {
+  const s = new THREE.Shape();
+  deckPolygon(side, dir).forEach((p, i) => i ? s.lineTo(p.x, -p.z) : s.moveTo(p.x, -p.z));
+  s.closePath();
+  const g = new THREE.ExtrudeGeometry(s, { depth: 0.34, bevelEnabled: false });
+  g.rotateX(-Math.PI / 2);                           // shape plane -> ground plane, depth -> +Y
+  put(land, g, M.grassTop, 0, -0.34, 0).name = name;
+}
+
+/* 9b. bed + banks as one ribbon; columns run north -> south so faces point up */
+function ribbon(rows) {
+  const v = [];
+  for (let i = 0; i < rows.length - 1; i++) for (let j = 0; j < rows[0].length - 1; j++) {
+    const a = rows[i][j], b = rows[i + 1][j], c = rows[i + 1][j + 1], d = rows[i][j + 1];
+    v.push(a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z,
+           a.x, a.y, a.z, c.x, c.y, c.z, d.x, d.y, d.z);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(v, 3));
+  g.computeVertexNormals();
+  return g;
+}
+const BED_Q = [1.03, 0.96, 0.86, 0.72, 0.55, 0.34, 0.12, -0.10, -0.32, -0.53, -0.72, -0.88, -1.03];
+const bedSpan = BED_Q.map(q => sSpan(s => { const p = riverPt(s, q); return inIsland(p.x, p.z); }));
+{
+  const rows = [];
+  for (let i = 0; i < 112; i++) {
+    const s = i / 111;
+    rows.push(BED_Q.map((q, j) => {
+      const sc = clampS(s, bedSpan[j]), p = riverPt(sc, q);
+      p.y = bedY(q, rvShift(-RV_A + sc * 2 * RV_A))
+          + (Math.abs(q) < 0.98 ? (Math.random() - 0.5) * 0.014 : 0);   // silt, not a mould
+      return p;
+    }));
+  }
+  put(land, ribbon(rows), M.dirt).name = 'riverBed';
+}
+
+/* 9c. midstream boulders (the §10 solver reflects off exactly these), gravel, reeds */
+const qAt = (s, f) => {                            // cross coord of water column f
+  const [qL, qR] = wetSpan(rvShift(-RV_A + s * 2 * RV_A));
+  return (qR + 0.05) + f * ((qL - 0.05) - (qR + 0.05));
+};
+const ROCKS = [{ s: 0.380, f: 0.42, r: 0.17 }, { s: 0.560, f: 0.63, r: 0.14 }];
+for (const k of ROCKS) {
+  const sh = rvShift(-RV_A + k.s * 2 * RV_A), q = qAt(k.s, k.f), p = riverPt(k.s, q);
+  const b = put(river, new THREE.IcosahedronGeometry(k.r, 0), M.stoneDk,
+                p.x, bedY(q, sh) + k.r * 0.62, p.z, 0.4, k.s * 9, 0.3);
+  b.scale.set(1.15, 0.85, 1.0); b.name = 'boulder';
+}
+
+// shingle crowding the water line, and a gravel bar on the inside of the bend
+for (let i = 0; i < 28; i++) {
+  const s = 0.15 + Math.random() * 0.70, side = Math.random() < 0.5 ? 1 : -1;
+  const sh = rvShift(-RV_A + s * 2 * RV_A), [qL, qR] = wetSpan(sh);
+  const q = (side > 0 ? qR : qL) + side * (0.02 + Math.random() * 0.17);
+  const p = riverPt(s, q);
+  const g = put(river, new THREE.DodecahedronGeometry(0.05 + Math.random() * 0.055, 0), M.stone,
+                p.x, bedY(q, sh) + 0.012, p.z, Math.random() * 3, Math.random() * 3, Math.random() * 3);
+  g.scale.set(1, 0.42 + Math.random() * 0.3, 1);
+}
+{
+  const s = 0.30, sh = rvShift(-RV_A + s * 2 * RV_A), q = wetSpan(sh)[1] - 0.10;
+  const p = riverPt(s, q);
+  put(river, new THREE.IcosahedronGeometry(0.42, 1), M.dirt, p.x, bedY(q, sh) - 0.05, p.z)
+    .scale.set(1.5, 0.30, 0.72);
+}
+for (let i = 0; i < 16; i++) {
+  const s = 0.15 + Math.random() * 0.70, side = i % 2 ? 1 : -1;
+  const sh = rvShift(-RV_A + s * 2 * RV_A), [qL, qR] = wetSpan(sh);
+  const q = (side > 0 ? qR : qL) + side * (0.09 + Math.random() * 0.13);
+  const p = riverPt(s, q);
+  const rd = put(river, new THREE.ConeGeometry(0.04, 0.30, 4), M.leaf, p.x, bedY(q, sh) + 0.13, p.z,
+                 THREE.MathUtils.randFloatSpread(0.4), Math.random() * 3, THREE.MathUtils.randFloatSpread(0.4));
+  rd.userData.tint = LEAF_TINTS[i % LEAF_TINTS.length];
+}
+
+/* 9d. plank footbridge: log sleepers on the banks, three planks, one hand rail */
+{
+  const c = riverPt(BR_S, 0), n = riverPt(BR_S, 1).sub(c);
+  const span = rvHalf(-RV_A + BR_S * 2 * RV_A) * 2 + 0.50;
+  const g = new THREE.Group(); g.name = 'footbridge';
+  g.position.set(c.x, 0, c.z); g.rotation.y = Math.atan2(-n.z, n.x);   // local +X spans the river
+  river.add(g);
+  for (const oz of [-0.19, 0, 0.19]) put(g, box(span, 0.05, 0.17), M.woodMid, 0, 0.135, oz);
+  for (const sx of [-1, 1]) {
+    put(g, new THREE.CylinderGeometry(0.07, 0.075, 0.62, 6), M.trunk, sx * (span / 2 - 0.10), 0.075, 0, Math.PI / 2);
+    put(g, box(0.07, 0.42, 0.07), M.timber, sx * (span / 2 - 0.22), 0.29, -0.30);
+  }
+  put(g, box(span - 0.34, 0.06, 0.06), M.timber, 0, 0.48, -0.30);
+}
+
+/* ==========================================================================
    BAKE  (spec §10)
    ========================================================================== */
 
-const bucketCount = bake(diorama);
+// The comet strike (§13) has to be able to hide the HOUSE without hiding the
+// island it stands on, so the house merges first and the second pass skips
+// anything already marked baked. Cost: one extra draw call for every material
+// the house shares with the rest of the model (stone, timber, glass, trim...).
+const houseBuckets = bake(house);
+const bucketCount  = bake(diorama) + houseBuckets;
 diorama.add(smoke);                       // added after bake so it is not merged
 
 /* ==========================================================================
-   SECTION 9 — LIGHTING
+   SECTION 10 — RIVER WATER  (an actual fluid solve, not a scrolling texture)
+   Height-field shallow water on the GPU: two half-float targets ping-pong a
+   192x32 grid through an explicit solve of the 2-D wave equation
+        d2h/dt2 = c^2 * laplacian(h)
+   (the linearised shallow-water system), semi-Lagrangian advected by the
+   stream's own flow profile — fast in the thalweg, slow at the banks — so waves
+   are carried downstream while they propagate. Banks and the two midstream
+   boulders are reflecting Neumann boundaries, the head of the reach is a ripple
+   inflow and its tail absorbs; both of those live OFF the island, so no source
+   or sink is ever in shot. Stability: C2 = (c*dt/dx)^2 = 0.22, under the 0.5
+   two-dimensional CFL limit, and h is hard-clamped, so it stays bounded however
+   long it runs. The displaced surface derives its own normals and its own depth,
+   so waves shade themselves and shallows go clear over the gravel.
    ========================================================================== */
-scene.add(new THREE.AmbientLight(0xfff2e0, 1.55));
+const SIM_W = 192, SIM_H = 32;
+const makeRT = () => new THREE.WebGLRenderTarget(SIM_W, SIM_H, {
+  type: THREE.HalfFloatType, format: THREE.RGBAFormat,
+  minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter,
+  depthBuffer: false, stencilBuffer: false
+});
+let simA = makeRT(), simB = makeRT();
 
-const sun = new THREE.DirectionalLight(0xffe9cc, 2.75);
+// obstacle rects in solver space, straight off the boulders placed in §9c
+const rockRect = k => {
+  const wWorld = (wetSpan(rvShift(-RV_A + k.s * 2 * RV_A))[1] * 2 + 0.10) * rvHalf(-RV_A + k.s * 2 * RV_A);
+  const ds = k.r / (2 * RV_A), df = k.r / Math.max(wWorld, 1e-3);
+  return new THREE.Vector4(k.s - ds, k.f - df, k.s + ds, k.f + df);
+};
+
+const simMat = new THREE.ShaderMaterial({
+  uniforms: {
+    uState: { value: null },
+    uTexel: { value: new THREE.Vector2(1 / SIM_W, 1 / SIM_H) },
+    uTime:  { value: 0 },
+    uDt:    { value: 1 / 60 },        // fixed step: stability must not ride on frame rate
+    uReset: { value: 1 },
+    uC2:    { value: 0.22 },          // (c*dt/dx)^2, 2-D CFL limit is 0.5
+    uFlow:  { value: 0.085 },         // uv/s downstream drift
+    uRockA: { value: rockRect(ROCKS[0]) },
+    uRockB: { value: rockRect(ROCKS[1]) }
+  },
+  vertexShader: `varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`,
+  fragmentShader: `
+    precision highp float;
+    uniform sampler2D uState; uniform vec2 uTexel;
+    uniform float uTime, uDt, uReset, uC2, uFlow; uniform vec4 uRockA, uRockB;
+    varying vec2 vUv;
+    float inRect(vec2 p, vec4 r){ return step(r.x,p.x)*step(p.x,r.z)*step(r.y,p.y)*step(p.y,r.w); }
+    float solid(vec2 p){ return max(inRect(p, uRockA), inRect(p, uRockB)); }
+    float tap(vec2 p, float hc){                       // reflective banks + boulders
+      if (p.x < 0.0 || p.x > 1.0 || p.y < 0.0 || p.y > 1.0) return hc;
+      if (solid(p) > 0.5) return hc;
+      return texture2D(uState, p).r;
+    }
+    void main(){
+      if (uReset > 0.5) { gl_FragColor = vec4(0.0); return; }
+      if (solid(vUv) > 0.5) { gl_FragColor = vec4(0.0); return; }
+
+      float bank = 1.0 - pow(abs(vUv.y - 0.5) * 2.0, 2.0);            // channel shear
+      vec2 src = clamp(vUv - vec2(uFlow * max(bank, 0.08), 0.0) * uDt, vec2(0.001), vec2(0.999));
+      vec4 st = texture2D(uState, src);
+      float h = st.r, hp = st.g;
+
+      float lap = tap(src + vec2(uTexel.x, 0.0), h) + tap(src - vec2(uTexel.x, 0.0), h)
+                + tap(src + vec2(0.0, uTexel.y), h) + tap(src - vec2(0.0, uTexel.y), h) - 4.0 * h;
+      float hn = (2.0 * h - hp + uC2 * lap) * 0.995;                  // + viscous loss
+
+      // Sources are Dirichlet BLENDS toward a bounded target, never accumulating
+      // adds: a DC add of A per step integrates to A/(1-damp) and pins the clamp.
+      float inlet = smoothstep(0.07, 0.0, vUv.x);                     // off-island: never in shot
+      float spill = (sin(vUv.y * 39.0 + uTime * 6.1) + sin(vUv.y * 14.0 - uTime * 3.7)
+                   + 0.6 * sin(vUv.y * 61.0 + uTime * 9.3)) * 0.010;
+      hn = mix(hn, spill, inlet * 0.50);
+
+      // boulders: stagnation crest held on the upstream face, alternating shedding
+      // aft. A linear height field has no advective term to raise these on its own.
+      vec2 dxs = vec2(uTexel.x * 1.5, 0.0);
+      float up = max(inRect(vUv + dxs, uRockA), inRect(vUv + dxs, uRockB));
+      float dn = max(inRect(vUv - dxs, uRockA), inRect(vUv - dxs, uRockB));
+      hn = mix(hn, 0.013, up * 0.35);
+      hn = mix(hn, 0.011 * sin(uTime * 7.0 + vUv.y * 30.0), dn * 0.35);
+
+      // distributed chop: two travelling gravity-wave forcings keep the whole
+      // reach alive instead of only the stretch near a source
+      hn += 2.0e-4 * (sin(vUv.x * 61.0 + vUv.y * 23.0 - uTime * 4.1)
+                    + sin(vUv.x * 37.0 - vUv.y * 44.0 + uTime * 3.3));
+
+      hn *= 1.0 - smoothstep(0.90, 1.0, vUv.x) * 0.14;                // absorbing tail, off-island
+      hn = clamp(hn, -0.05, 0.05);                                    // hard bound
+      gl_FragColor = vec4(hn, h, min(abs(lap) * 45.0, 1.0), 1.0);
+    }`,
+  depthTest: false, depthWrite: false
+});
+const simScene = new THREE.Scene();
+simScene.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), simMat));
+const simCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+
+/* 10b. the surface: a sheet that follows the meander, one vertex per solver
+   texel. Each column is clipped in its own s to the island outline, so the water
+   just stops on the cut face of the diorama — no lip, no cap, no border. */
+const waterGeo = (() => {
+  const pos = [], uvs = [], dep = [], idx = [];
+  const span = [];
+  for (let j = 0; j < SIM_H; j++) {
+    const f = j / (SIM_H - 1);
+    span.push(sSpan(s => { const p = riverPt(s, qAt(s, f)); return inIsland(p.x, p.z); }));
+  }
+  for (let i = 0; i < SIM_W; i++) {
+    const s = i / (SIM_W - 1);
+    for (let j = 0; j < SIM_H; j++) {
+      const f = j / (SIM_H - 1), sc = clampS(s, span[j]);
+      const q = qAt(sc, f), p = riverPt(sc, q);
+      pos.push(p.x, RV_LVL, p.z);
+      uvs.push(s, f);                                  // solver space stays undistorted
+      dep.push(Math.max(RV_LVL - bedY(q, rvShift(-RV_A + sc * 2 * RV_A)), 0));
+    }
+  }
+  for (let i = 0; i < SIM_W - 1; i++) for (let j = 0; j < SIM_H - 1; j++) {
+    const a = i * SIM_H + j, b = a + SIM_H;
+    idx.push(a, b, b + 1, a, b + 1, a + 1);            // columns run north -> south: faces up
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  g.setAttribute('aDepth', new THREE.Float32BufferAttribute(dep, 1));
+  g.setIndex(idx);
+  g.computeVertexNormals();
+  return g;
+})();
+const BR_UV = [BR_S - 0.028, BR_S + 0.028];
+
+const waterMat = new THREE.ShaderMaterial({
+  uniforms: {
+    uState:   { value: null },
+    uTexel:   { value: new THREE.Vector2(1 / SIM_W, 1 / SIM_H) },
+    uCell:    { value: new THREE.Vector2(2 * RV_A / SIM_W, 1.05 / SIM_H) },
+    uAmp:     { value: 1.4 },                          // height gain; crest ~0.034 world
+    uSun:     { value: new THREE.Vector3(0, 1, 0) },   // sun direction in VIEW space
+    uSunCol:  { value: new THREE.Color(0xffe9cc) },
+    uShallow: { value: new THREE.Color(0x8aa176) },    // silty green over the gravel
+    uDeep:    { value: new THREE.Color(0x2b4a42) },
+    uBridge:  { value: new THREE.Vector2(BR_UV[0], BR_UV[1]) },
+    // §11 drives these: a ShaderMaterial gets no automatic fog, and the banks
+    // around the stream DO fog, so the water has to do it by hand or it floats
+    // out of the haze at night. Applied in gamma space, matching where three.js
+    // puts fog_fragment (after colorspace_fragment).
+    uFogCol:  { value: new THREE.Color(0x0a1128) },
+    uFogD:    { value: 0.0 },
+    uSpecGain:{ value: 0.85 }                          // moonlight glints harder and narrower
+  },
+  vertexShader: `
+    uniform sampler2D uState; uniform vec2 uTexel, uCell; uniform float uAmp;
+    attribute float aDepth;
+    varying vec3 vN; varying vec3 vV; varying vec2 vUv; varying float vFoam; varying float vDepth;
+    varying float vFogDepth;
+    void main(){
+      vUv = uv; vDepth = aDepth;
+      vec4 s = texture2D(uState, uv);
+      vFoam = s.b;
+      float hx = texture2D(uState, uv + vec2(uTexel.x, 0.0)).r
+               - texture2D(uState, uv - vec2(uTexel.x, 0.0)).r;
+      float hz = texture2D(uState, uv + vec2(0.0, uTexel.y)).r
+               - texture2D(uState, uv - vec2(0.0, uTexel.y)).r;
+      // shallows carry less swell, exactly as a real riffle does
+      float g = clamp(aDepth / 0.10, 0.25, 1.0);
+      vec3 p = position; p.y += s.r * uAmp * g;
+      // uv.y runs across the stream toward -Z, hence the sign flip on that slope
+      vec3 n = vec3(-hx * uAmp / (2.0 * uCell.x), 1.0, hz * uAmp / (2.0 * uCell.y));
+      vec4 mv = modelViewMatrix * vec4(p, 1.0);
+      vN = normalize(normalMatrix * normalize(n));
+      vV = -mv.xyz;
+      vFogDepth = -mv.z;
+      gl_Position = projectionMatrix * mv;
+    }`,
+  fragmentShader: `
+    precision highp float;
+    uniform vec3 uSun, uSunCol, uShallow, uDeep, uFogCol; uniform vec2 uBridge;
+    uniform float uFogD, uSpecGain;
+    varying vec3 vN; varying vec3 vV; varying vec2 vUv; varying float vFoam; varying float vDepth;
+    varying float vFogDepth;
+    void main(){
+      vec3 n = normalize(vN), v = normalize(vV);
+      float ndl  = max(dot(n, uSun), 0.0);
+      float spec = pow(max(dot(n, normalize(uSun + v)), 0.0), 80.0);
+      float fres = pow(1.0 - max(dot(n, v), 0.0), 4.0);
+      float d    = clamp(vDepth / 0.17, 0.0, 1.0);                    // 0 on the gravel, 1 in the thalweg
+      vec3 col = mix(uShallow, uDeep, d) * (0.62 + 0.50 * ndl);
+      col += uSunCol * spec * uSpecGain + vec3(0.78, 0.85, 0.92) * fres * 0.30;
+      col += smoothstep(0.30, 0.80, vFoam) * 0.50;                    // churn behind the boulders
+      col += smoothstep(0.55, 0.10, d) * smoothstep(0.12, 0.45, vFoam) * 0.35;   // riffles
+      // ponytail: under-bridge darkening is a static AO band, not a sun-tracked
+      // shadow — the diorama spins and the planks occlude from every angle anyway
+      col *= 1.0 - 0.30 * (smoothstep(uBridge.x - 0.012, uBridge.x, vUv.x)
+                         - smoothstep(uBridge.y, uBridge.y + 0.012, vUv.x));
+      vec3 out3 = pow(col, vec3(0.4545));
+      float fogF = 1.0 - exp(-uFogD * uFogD * vFogDepth * vFogDepth);  // FogExp2, by hand
+      out3 = mix(out3, uFogCol, clamp(fogF, 0.0, 1.0));
+      gl_FragColor = vec4(out3, mix(0.30, 0.93, d));                   // shallows read clear
+    }`,
+  transparent: true
+});
+const water = new THREE.Mesh(waterGeo, waterMat);
+water.name = 'riverWater'; water.frustumCulled = false; water.renderOrder = 1;
+// geometry is already in diorama space (positions came out of riverPt), so no offset
+diorama.add(water);                       // after bake, like the smoke
+
+function updateWater() {
+  // fixed-step integrator: advance the source phase by uDt too, so the whole
+  // solve is frame-rate independent (a slow frame slows the water, never the
+  // stability margin)
+  simMat.uniforms.uTime.value += simMat.uniforms.uDt.value;
+  simMat.uniforms.uState.value = simA.texture;
+  renderer.setRenderTarget(simB);
+  renderer.render(simScene, simCam);
+  renderer.setRenderTarget(null);
+  [simA, simB] = [simB, simA];
+  waterMat.uniforms.uState.value = simA.texture;
+}
+updateWater(); updateWater();              // uReset still 1: zero both targets
+simMat.uniforms.uReset.value = 0;
+
+/* ==========================================================================
+   SECTION 11 — LIGHTING + DAY/NIGHT CONTROLLER
+   Every value the toggle touches is registered once with track(), which stashes
+   the two endpoints in the target's own userData.dayValue / userData.nightValue
+   and remembers (target, key). setLightingState() then lerps the WHOLE registry
+   from one scalar — no per-object branching, and a third preset (dusk) needs
+   only a third value per entry, not a third code path.
+
+   Sky is one inverted shell with a two-colour vertical gradient, so day and
+   night are the same object with two lerped uniforms — nothing is created or
+   destroyed on toggle. Moon, glow and stars exist from the start at zero
+   opacity, and every night-only light sits at intensity 0 rather than being
+   added late, because changing the LIGHT COUNT is what forces three.js to
+   recompile every material in the scene.
+   ========================================================================== */
+
+/* --- 11a. the generic tween registry --------------------------------------- */
+const tracks = [];
+/** register one lerpable property. `day`/`night` may be numbers, Colors or
+ *  Vector3s — those three cover every value in the presets. */
+function track(target, key, day, night) {
+  const ud = target.userData || (target.userData = {});
+  (ud.dayValue  || (ud.dayValue  = {}))[key] = day;
+  (ud.nightValue || (ud.nightValue = {}))[key] = night;
+  tracks.push({ target, key });
+  return target;
+}
+const nightOnly = [];             // objects culled outright while it is daytime
+
+let lightT = 0;                   // SINGLE SOURCE OF TRUTH: 0 = day, 1 = night
+let litFrom = 0, litTo = 0, litDur = 0, litElapsed = 0;
+
+function applyLighting(t) {
+  for (const { target, key } of tracks) {
+    const a = target.userData.dayValue[key], b = target.userData.nightValue[key];
+    if (a.isColor)        target[key].lerpColors(a, b, t);
+    else if (a.isVector3) target[key].lerpVectors(a, b, t);
+    else                  target[key] = a + (b - a) * t;
+  }
+  // The key light's two endpoints sit on a sphere of radius KEY_DIST, but a
+  // straight lerp between them cuts a CHORD — mid-tween it sags ~16% closer to
+  // the model, which pushes the near face of the diorama in front of the fitted
+  // shadow near plane and makes shadows pop. Re-project onto the sphere: the
+  // radius is then constant, the fitted frustum stays valid, and the light
+  // sweeps across the sky instead of through it. (Requires the two directions
+  // not be antipodal; they are 65 deg apart.)
+  sun.position.sub(sphere.center).setLength(KEY_DIST).add(sphere.center);
+  for (const o of nightOnly) o.visible = t > 0.02;
+  // the water shades itself in VIEW space; camera is static, so this is just the
+  // key-light direction rotated into it — recomputed only while t is moving
+  waterMat.uniforms.uSun.value.copy(sun.position).sub(sun.target.position).normalize()
+    .applyQuaternion(camera.quaternion.clone().invert());
+  litBtn.textContent = t > 0.5 ? '☾' : '☀';
+  litBtn.classList.toggle('night', t > 0.5);
+  sndBtn.classList.toggle('night', t > 0.5);
+  cmtBtn.classList.toggle('night', t > 0.5);
+}
+
+/** Kick off a transition. `preset` is a key of lightingPresets. */
+function setLightingState(preset, transitionDuration = LIT_FADE) {
+  const target = lightingPresets[preset];
+  if (!target) throw new Error(`unknown lighting preset: ${preset}`);
+  litFrom = lightT; litTo = target.t; litDur = Math.max(transitionDuration, 0); litElapsed = 0;
+  litBtn.setAttribute('aria-pressed', String(target.t > 0.5));
+  litBtn.title = target.t > 0.5 ? 'Night — click (or press N) for day'
+                                : 'Daytime — click (or press N) for night';
+  // Shadow PROJECTION is fitted once, at build time, and both presets put the
+  // key light at the same distance from the model centre — so the frustum stays
+  // valid across the whole tween and updateProjectionMatrix() is never called
+  // per step. (The shadow MAP itself still redraws every frame: the diorama
+  // spins, so it would have to anyway.)
+  if (litDur === 0) { lightT = litTo; applyLighting(lightT); }
+  return lightT;
+}
+function updateLighting(dt) {
+  if (lightT === litTo) return;
+  litElapsed += dt;
+  const u = litDur > 0 ? Math.min(litElapsed / litDur, 1) : 1;
+  const s = u * u * (3 - 2 * u);                        // smoothstep ease, no library
+  lightT = litFrom + (litTo - litFrom) * s;
+  if (u >= 1) lightT = litTo;
+  applyLighting(lightT);
+}
+
+/* --- 11b. presets ---------------------------------------------------------- */
+const C = h => new THREE.Color(h);
+const lightingPresets = {
+  day: {
+    t: 0,
+    sky:    { lo: C(LIT_SKY_D[0]), hi: C(LIT_SKY_D[1]) },
+    fog:    { color: C(LIT_FOGCOL_D), density: LIT_FOG_D },
+    ambient:{ color: C(LIT_AMB_D[0]), intensity: LIT_AMB_D[1] },
+    key:    { color: C(LIT_KEY_D[0]), intensity: LIT_KEY_D[1],
+              dir: new THREE.Vector3(...LIT_KEY_DIR_D).normalize() },
+    fill:   { color: C(LIT_FILL_D[0]), intensity: LIT_FILL_D[1] },
+    emissive: { window: 0, headlamp: 0.5, taillamp: 0.45 },   // day = the original lens values
+    points: { window: 0, headlamp: 0 },
+    celestial: { moon: 0, glow: 0, stars: 0 },
+    smoke:  { gain: 0.55, color: C(0xcfc6bb) },
+    water:  { shallow: C(0x8aa176), deep: C(0x2b4a42), sun: C(0xffe9cc), spec: 0.85 }
+  },
+  night: {
+    t: 1,
+    sky:    { lo: C(LIT_SKY_N[0]), hi: C(LIT_SKY_N[1]) },
+    fog:    { color: C(LIT_FOGCOL_N), density: LIT_FOG_N },
+    ambient:{ color: C(LIT_AMB_N[0]), intensity: LIT_AMB_N[1] },
+    key:    { color: C(LIT_KEY_N[0]), intensity: LIT_KEY_N[1],
+              dir: new THREE.Vector3(...LIT_KEY_DIR_N).normalize() },
+    fill:   { color: C(LIT_FILL_N[0]), intensity: LIT_FILL_N[1] },
+    emissive: { window: LIT_WIN_EM[1], headlamp: 1.75, taillamp: 1.10 },
+    points: { window: LIT_WIN_PT[1], headlamp: LIT_HEAD[1] },
+    celestial: { moon: 1, glow: LIT_GLOW[1], stars: 1 },
+    smoke:  { gain: 0.72, color: C(0xb9c6da) },               // catches the moonlight
+    water:  { shallow: C(0x24384a), deep: C(0x111f2e), sun: C(0xbcd0f2), spec: 1.35 }
+  }
+};
+const PD = lightingPresets.day, PN = lightingPresets.night;
+
+/* --- 11c. sky shell: one gradient, two lerped colours ---------------------- */
+// The gradient runs on CAMERA-SPACE y, not world y. On a world-y gradient the
+// visible band of a 60-radius shell, seen by a camera that looks 30 deg DOWN,
+// is the far wall of the sphere at world y -22 to -33 -- so the whole screen
+// samples one tiny slice near the bottom of the ramp and no gradient renders at
+// all. Camera-space y under an orthographic camera IS screen y (rays are
+// parallel), so mv.y / viewSize maps exactly to -1..+1 bottom-to-top, and the
+// mapping is linear in position, so interpolating it across the shell's coarse
+// 24x16 triangles is exact rather than approximate.
+const sky = new THREE.Mesh(
+  new THREE.SphereGeometry(LIT_SKY_R, 24, 16),
+  new THREE.ShaderMaterial({
+    uniforms: { uLo: { value: PD.sky.lo.clone() }, uHi: { value: PD.sky.hi.clone() },
+                uHalfH: { value: viewSize } },
+    vertexShader: `uniform float uHalfH; varying float vK;
+      void main(){ vec4 mv = modelViewMatrix * vec4(position, 1.0);
+        vK = mv.y / uHalfH * 0.5 + 0.5;                    // 0 at frame bottom, 1 at frame top
+        gl_Position = projectionMatrix * mv; }`,
+    // k*k keeps the bright band low and the zenith dark, which is the measured
+    // shape of the reference: #0d2b4f just above the roofline, #01040f at the top
+    fragmentShader: `uniform vec3 uLo, uHi; varying float vK;
+      void main(){ float k = clamp(vK, 0.0, 1.0);
+        gl_FragColor = vec4(mix(uLo, uHi, k * k), 1.0); }`,
+    side: THREE.BackSide, depthWrite: false, fog: false
+  })
+);
+sky.name = 'sky'; sky.frustumCulled = false; sky.renderOrder = -10;
+scene.add(sky);
+track(sky.material.uniforms.uLo, 'value', PD.sky.lo, PN.sky.lo);
+track(sky.material.uniforms.uHi, 'value', PD.sky.hi, PN.sky.hi);
+
+// scene.background is belt-and-braces behind the shell, and it is what the
+// canvas clears to, so a resize mid-frame can never flash white.
+scene.background = PD.fog.color.clone();
+track(scene, 'background', PD.sky.lo, PN.sky.lo);
+
+/* --- 11d. fog -------------------------------------------------------------- */
+// Created NOW, at density 0, not on first toggle: adding fog to a scene sets
+// USE_FOG on every material and recompiles all of them. Do that once, up front.
+scene.fog = new THREE.FogExp2(PD.fog.color.getHex(), LIT_FOG_D);
+track(scene.fog, 'color', PD.fog.color, PN.fog.color);
+track(scene.fog, 'density', PD.fog.density, PN.fog.density);
+track(waterMat.uniforms.uFogCol, 'value', PD.fog.color, PN.fog.color);
+track(waterMat.uniforms.uFogD, 'value', PD.fog.density, PN.fog.density);
+
+/* --- 11e. ambient / key / fill --------------------------------------------- */
+const ambient = new THREE.AmbientLight(PD.ambient.color.getHex(), PD.ambient.intensity);
+scene.add(ambient);
+track(ambient, 'intensity', PD.ambient.intensity, PN.ambient.intensity);
+track(ambient, 'color', PD.ambient.color, PN.ambient.color);
+
+const sun = new THREE.DirectionalLight(PD.key.color.getHex(), PD.key.intensity);
 sun.castShadow = true;
 sun.shadow.mapSize.set(2048, 2048);                       // spec §9
 sun.shadow.bias = -0.0006;
 sun.shadow.normalBias = 0.022;
 scene.add(sun, sun.target);
+track(sun, 'intensity', PD.key.intensity, PN.key.intensity);
+track(sun, 'color', PD.key.color, PN.key.color);
 
 // Fit the shadow frustum tightly to the model bounds. The diorama spins, so we
-// fit to its bounding SPHERE — the tightest frustum that stays valid at every yaw.
+// fit to its bounding SPHERE — the tightest frustum that stays valid at every
+// yaw AND at every key-light direction, which is why day and night can share it.
 const bounds = new THREE.Box3().setFromObject(diorama);
 const sphere = bounds.getBoundingSphere(new THREE.Sphere());
+const KEY_DIST = sphere.radius * 2.2;
 {
-  const R = sphere.radius, dist = R * 2.2;
-  const dir = new THREE.Vector3(0.62, 0.72, 0.32).normalize();
   sun.target.position.copy(sphere.center);
-  sun.position.copy(sphere.center).addScaledVector(dir, dist);
+  sun.position.copy(sphere.center).addScaledVector(PD.key.dir, KEY_DIST);
   const c = sun.shadow.camera;
-  c.left = -R; c.right = R; c.top = R; c.bottom = -R;
-  c.near = dist - R * 1.05; c.far = dist + R * 1.05;
-  c.updateProjectionMatrix();
+  c.left = -sphere.radius; c.right = sphere.radius;
+  c.top = sphere.radius; c.bottom = -sphere.radius;
+  c.near = KEY_DIST - sphere.radius * 1.05; c.far = KEY_DIST + sphere.radius * 1.05;
+  c.updateProjectionMatrix();                             // the only call, ever
 }
+// Both endpoints are sphere.center + dir * KEY_DIST with the SAME KEY_DIST, so
+// |position - center| is constant along the lerp and near/far stay valid.
+track(sun, 'position',
+      sphere.center.clone().addScaledVector(PD.key.dir, KEY_DIST),
+      sphere.center.clone().addScaledVector(PN.key.dir, KEY_DIST));
 
 // secondary low-intensity cool-blue fill from the opposite side
-const fill = new THREE.DirectionalLight(0x9dc0ff, 0.85);
+const fill = new THREE.DirectionalLight(PD.fill.color.getHex(), PD.fill.intensity);
 fill.position.copy(sphere.center).add(new THREE.Vector3(-7.5, 4.2, -6.0));
 fill.target.position.copy(sphere.center);
 scene.add(fill, fill.target);
+track(fill, 'intensity', PD.fill.intensity, PN.fill.intensity);
+track(fill, 'color', PD.fill.color, PN.fill.color);
+
+/* --- 11f. moon + glow + stars (present always, faded by opacity) -----------
+   All parented to the CAMERA. An orthographic camera does not see a dome, it
+   sees a narrow rectangular tube -- +-viewSize*aspect by +-viewSize, straight
+   through the scene. A moon at a physically-correct sky position therefore
+   projects clean off the edge: the old world placement landed at screen
+   (-27.4, +18.5) against bounds of (+-10.5, +-6.2), nearly three frame-widths
+   out, and of 420 stars on a 56-radius shell only the ~5 that happened to fall
+   inside the tube were ever on screen. Under an ortho camera, camera-space x/y
+   ARE screen coordinates in world units, so placing the sky furniture here is
+   the only way it lands in shot at any aspect ratio. The camera has to be in
+   the scene graph for its children to be traversed and drawn. */
+scene.add(camera);
+const celestial = new THREE.Group();
+celestial.name = 'celestial';
+camera.add(celestial);
+
+const moonDir = PN.key.dir.clone();
+const MOON_DEPTH = 56;                        // inside the 60-radius shell, behind the model
+
+// Craters: the reference disc is visibly mottled, and at ~35 screen px a flat
+// white circle reads as a placeholder rather than a moon.
+const moonTex = (() => {
+  const c = document.createElement('canvas'); c.width = c.height = 128;
+  const x = c.getContext('2d');
+  x.fillStyle = '#ffffff'; x.fillRect(0, 0, 128, 128);
+  for (let i = 0; i < 14; i++) {
+    const cx = 6 + Math.random() * 116, cy = 6 + Math.random() * 116, r = 6 + Math.random() * 17;
+    const g = x.createRadialGradient(cx, cy, 0, cx, cy, r);
+    const a = 0.10 + Math.random() * 0.13;
+    g.addColorStop(0.00, `rgba(146,172,204,${a})`);
+    g.addColorStop(1.00, 'rgba(146,172,204,0)');
+    x.fillStyle = g; x.beginPath(); x.arc(cx, cy, r, 0, 6.2832); x.fill();
+  }
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+})();
+
+const moonMat = new THREE.MeshBasicMaterial({ color: LIT_MOON_COL, map: moonTex,
+                                              transparent: true, opacity: 0, fog: false });
+const moon = new THREE.Mesh(new THREE.SphereGeometry(LIT_MOON_R, 24, 16), moonMat);
+moon.name = 'moon'; moon.castShadow = false; moon.receiveShadow = false;
+moon.renderOrder = -5;
+celestial.add(moon);
+track(moonMat, 'opacity', PD.celestial.moon, PN.celestial.moon);
+nightOnly.push(moon);
+
+// soft halo: one radial-gradient CanvasTexture on an additive sprite behind it.
+// Stops are the reference's measured falloff, bg-subtracted and normalised: the
+// halo peaks just outside the disc and is gone by 3.6 disc radii.
+const glowTex = (() => {
+  const c = document.createElement('canvas'); c.width = c.height = 256;
+  const x = c.getContext('2d');
+  const g = x.createRadialGradient(128, 128, 0, 128, 128, 128);
+  g.addColorStop(0.00, 'rgba(255,255,255,1.00)');
+  g.addColorStop(0.28, 'rgba(255,255,255,1.00)');   // disc edge sits here
+  g.addColorStop(0.38, 'rgba(255,255,255,0.75)');
+  g.addColorStop(0.47, 'rgba(255,255,255,0.55)');
+  g.addColorStop(0.59, 'rgba(255,255,255,0.35)');
+  g.addColorStop(0.71, 'rgba(255,255,255,0.23)');
+  g.addColorStop(0.86, 'rgba(255,255,255,0.10)');
+  g.addColorStop(1.00, 'rgba(255,255,255,0.00)');
+  x.fillStyle = g; x.fillRect(0, 0, 256, 256);
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+})();
+const glowMat = new THREE.SpriteMaterial({
+  map: glowTex, color: LIT_GLOW[0], transparent: true, opacity: 0,
+  blending: THREE.AdditiveBlending, depthWrite: false, fog: false
+});
+const moonGlow = new THREE.Sprite(glowMat);
+moonGlow.name = 'moonGlow';
+moonGlow.scale.setScalar(LIT_MOON_R * LIT_GLOW[2]);
+moonGlow.renderOrder = -6;                                          // behind the disc, over the sky
+celestial.add(moonGlow);
+track(glowMat, 'opacity', PD.celestial.glow, PN.celestial.glow);
+nightOnly.push(moonGlow);
+
+// The disc sits ON its own light's screen ray, so the shading and the moon can
+// never disagree about where the light is coming from: take the key direction
+// into camera space, keep its x:y ratio, and scale it to LIT_MOON_SCR of the
+// half-frame-height. Only the x component depends on aspect (a narrow window
+// would push it off the side), so this is re-run on resize.
+function placeMoon() {
+  const d = moonDir.clone().applyQuaternion(camera.quaternion.clone().invert());
+  const y = viewSize * LIT_MOON_SCR;
+  let x = d.y !== 0 ? y * (d.x / d.y) : 0;
+  const lim = camera.right * 0.78;
+  x = Math.max(-lim, Math.min(lim, x));
+  moon.position.set(x, y, -MOON_DEPTH);
+  moonGlow.position.set(x, y, -MOON_DEPTH - 0.5);
+}
+placeMoon();
+
+// stars: a Points slab across the frame, per-star size and brightness so the
+// field does not read as a regular grid of identical dots. The slab is a little
+// wider than a 16:9 frame (13.6 vs 11.02 half-width) so it still reaches the
+// edges on a wide window without regenerating on resize; the overhang costs a
+// handful of clipped vertices and nothing else. Depth 72 +-4 is past the model
+// and still well inside the sky shell, whose far wall is ~82 deep from here.
+const STAR_X = 13.6, STAR_Y = 6.6, STAR_Z = 72;
+const stars = (() => {
+  const pos = new Float32Array(LIT_STARS * 3), sz = new Float32Array(LIT_STARS),
+        br  = new Float32Array(LIT_STARS);
+  for (let n = 0; n < LIT_STARS; n++) {
+    pos[n*3]     = (Math.random() * 2 - 1) * STAR_X;
+    // biased upward: the reference has no stars in its bottom corners
+    pos[n*3 + 1] = (Math.random() * 1.25 - 0.25) * STAR_Y;
+    pos[n*3 + 2] = -STAR_Z + (Math.random() * 2 - 1) * 4;
+    sz[n] = 1.0 + Math.random() * 1.9;                   // (ref) stars read 1-3 px
+    br[n] = 0.30 + Math.random() * 0.70;
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  g.setAttribute('aSize',  new THREE.BufferAttribute(sz, 1));
+  g.setAttribute('aBright', new THREE.BufferAttribute(br, 1));
+  const m = new THREE.ShaderMaterial({
+    uniforms: { uOpacity: { value: 0 }, uTime: { value: 0 }, uDpr: { value: 1 } },
+    vertexShader: `attribute float aSize; attribute float aBright;
+      uniform float uTime, uDpr; varying float vB;
+      void main(){
+        // slow twinkle, phase keyed off the star's own position so it is stable
+        float tw = 0.82 + 0.18 * sin(uTime * 1.7 + position.x * 0.7 + position.y * 0.4);
+        vB = aBright * tw;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        gl_PointSize = aSize * uDpr;                       // sizeAttenuation off: fixed pixels
+      }`,
+    fragmentShader: `uniform float uOpacity; varying float vB;
+      void main(){
+        vec2 d = gl_PointCoord - 0.5;
+        float a = smoothstep(0.5, 0.08, length(d)) * vB * uOpacity;
+        if (a < 0.01) discard;
+        gl_FragColor = vec4(vec3(0.90, 0.94, 1.0), a);
+      }`,
+    // depthTest stays ON: the slab sits 72 deep, well behind the model, so the
+    // house and the hills occlude correctly. depthWrite off so stars never
+    // occlude each other or the halo.
+    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending
+  });
+  const p = new THREE.Points(g, m);
+  p.name = 'stars'; p.frustumCulled = false; p.renderOrder = -8;
+  return p;
+})();
+celestial.add(stars);
+track(stars.material.uniforms.uOpacity, 'value', PD.celestial.stars, PN.celestial.stars);
+nightOnly.push(stars);
+
+/* --- 11g. night clouds: a thin veil drifting past the moon ----------------- */
+// Sprites, not geometry: they always face the camera, so a flat lumpy silhouette
+// is all the shape they need, and there is nothing to shade. Camera-parented for
+// the same reason as the moon. Under an ortho camera apparent size does not fall
+// off with distance, so these are sized in world units against the 12.4-unit
+// frame height, not "big because far away".
+const cloudTex = (() => {
+  const c = document.createElement('canvas'); c.width = 256; c.height = 128;
+  const x = c.getContext('2d');
+  // ~16 overlapping soft blobs along a squashed band => a lumpy cloud edge
+  const blob = (cx, cy, r, a) => {
+    const g = x.createRadialGradient(cx, cy, 0, cx, cy, r);
+    g.addColorStop(0.00, `rgba(255,255,255,${a})`);
+    g.addColorStop(0.55, `rgba(255,255,255,${a * 0.42})`);
+    g.addColorStop(1.00, 'rgba(255,255,255,0)');
+    x.fillStyle = g; x.beginPath(); x.arc(cx, cy, r, 0, 6.2832); x.fill();
+  };
+  for (let i = 0; i < 16; i++) {
+    const u = (i + 0.5) / 16;
+    const cx = 26 + u * 204;
+    const hump = Math.sin(u * Math.PI);                 // fat in the middle, wispy at the ends
+    blob(cx, 74 - hump * 16 - Math.random() * 10, 14 + hump * 30 + Math.random() * 10, 0.30 + hump * 0.32);
+  }
+  for (let i = 0; i < 7; i++) blob(40 + Math.random() * 176, 88 + Math.random() * 12, 12 + Math.random() * 20, 0.10);
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+})();
+
+const clouds = new THREE.Group();
+clouds.name = 'clouds';
+celestial.add(clouds);
+const cloudMats = [];
+const CLOUD_Z = 66, CLOUD_WRAP = 17;
+// [camera-space x, y as a fraction of half-frame-height, width, night opacity]
+const CLOUD_BANK = [
+  [  1.9, 0.60, 5.4, 0.62],   // the veil that drifts across the moon
+  [ -4.6, 0.79, 4.2, 0.44],
+  [  7.4, 0.45, 6.2, 0.38],
+  [  5.2, 0.87, 3.8, 0.34],
+  [ -9.8, 0.53, 5.0, 0.30],
+  [ 12.6, 0.72, 6.6, 0.26],
+  [-14.2, 0.35, 4.6, 0.22],
+  [ -1.2, 0.31, 5.8, 0.20]
+];
+for (const [x, yf, w, op] of CLOUD_BANK) {
+  const m = new THREE.SpriteMaterial({
+    map: cloudTex, color: LIT_CLOUD_COL, transparent: true, opacity: 0,
+    depthWrite: false, fog: false, blending: THREE.NormalBlending
+  });
+  const s = new THREE.Sprite(m);
+  s.position.set(x, viewSize * yf, -CLOUD_Z);
+  s.scale.set(w, w * 0.5, 1);                            // texture is 2:1
+  s.name = 'cloud';
+  s.renderOrder = -7;
+  // sprite culling tests the centre point only, so a cloud whose centre has just
+  // left the frame but whose body still overlaps the edge would pop out. Eight
+  // sprites is not worth culling for.
+  s.frustumCulled = false;
+  clouds.add(s);
+  cloudMats.push(m);
+  // brighter nearer the moon: these are the ones it is actually lighting
+  track(m, 'opacity', 0, op);
+  nightOnly.push(s);
+}
+
+/* --- 11h. window glow: emissive on the shared glass material + real light --- */
+// The bake merged all four windows into ONE mesh on M.glass, so the emissive is
+// a single material tween. MeshPhysicalMaterial already has emissive/emissiveIntensity
+// — no need to swap in a MeshStandardMaterial and rebuild the merged bucket.
+M.glass.emissive = C(LIT_WIN_EM[0]);
+M.glass.emissiveIntensity = 0;
+track(M.glass, 'emissiveIntensity', PD.emissive.window, PN.emissive.window);
+track(M.lampLens, 'emissiveIntensity', PD.emissive.headlamp, PN.emissive.headlamp);
+track(M.tailLens, 'emissiveIntensity', PD.emissive.taillamp, PN.emissive.taillamp);
+
+// bake() empties the Groups but leaves them in place with their transforms, so
+// lights parented to `house` and `car` still inherit the right frame and spin
+// with the diorama.
+const winLights = [];
+const WIN_OUT = LIT_WIN_PT[4];               // standoff from the wall face
+for (const [x, y, z] of [[-1.14, WIN_Y - 0.08, HZ + WIN_OUT], [1.14, WIN_Y - 0.08, HZ + WIN_OUT],
+                         [HX + WIN_OUT, WIN_Y - 0.08, 0], [0, WIN_Y - 0.08, -(HZ + WIN_OUT)]]) {
+  const p = new THREE.PointLight(LIT_WIN_PT[0], 0, LIT_WIN_PT[2], LIT_WIN_PT[3]);
+  p.position.set(x, y, z);
+  p.castShadow = false;                     // pooled warm spill, not a shadow caster
+  p.name = 'winGlow';
+  house.add(p); winLights.push(p);
+  track(p, 'intensity', PD.points.window, PN.points.window);
+}
+
+// ROOF LEAK FIX. These four lights sit OUTSIDE the wall face (the wall is at
+// HX/HZ) on purpose: they are the warm pool that a lit window throws onto the
+// stucco around it and onto the ground below, and they castShadow:false, so
+// nothing occludes them. That same unoccluded spill also washed the underside and
+// the front slope of the roof -- the leak. Shadow maps would fix it at the cost of
+// four extra depth passes for one wall's worth of glow, so instead the roof is
+// excluded from these lights by layer. That exclusion is also what lets the pool
+// be as wide as the reference wants: with the roof unreachable, a 3.4 radius costs
+// nothing above the eaves.
+//
+// THREE LAYER MASKS, THE WHOLE RULE. Two separate tests use the same masks:
+//   * a light illuminates a mesh iff   light.layers.test(mesh.layers)
+//   * BUT WebGLRenderer.projectObject also drops any object -- lights included --
+//     whose layers miss the CAMERA's: `const visible = object.layers.test(camera.layers);
+//     ... else if (object.isLight) currentRenderState.pushLight(object);`
+//     (three.module.js:16553, r180). Put a light on layer 1 alone and the camera,
+//     on layer 0, never pushes it into the render state: the light is not dimmed
+//     or clipped, it is GONE, and all that is left of the window is the emissive
+//     pane -- a neon rectangle with no spill. So the camera has to opt in too.
+// Final masks: camera {0,1}, roof {0}, every other mesh {0,1}, window lights {1}.
+const WIN_LAYER = 1;
+diorama.traverse(o => {
+  if ((o.isMesh || o.isInstancedMesh) && o.material !== M.terracotta) o.layers.enable(WIN_LAYER);
+});
+for (const p of winLights) p.layers.set(WIN_LAYER);
+camera.layers.enable(WIN_LAYER);             // or the four lights above never render at all
+
+/* --- 11i. headlamps ------------------------------------------------------- */
+// Parented to `car`, so CAR_POS/CAR_YAW and the diorama spin all come for free.
+const headLights = [];
+for (const sz of [1, -1]) {
+  const s = new THREE.SpotLight(LIT_HEAD[0], 0, 7.0, LIT_HEAD[2], 0.45, 1.4);
+  s.position.set(1.22, 0.455, sz * 0.275);
+  s.target.position.set(4.6, -0.35, sz * 0.60);            // local: down the lane, splaying out
+  s.castShadow = false;                                    // spec: off, for performance
+  s.name = 'headLampSpot';
+  car.add(s, s.target); headLights.push(s);
+  track(s, 'intensity', PD.points.headlamp, PN.points.headlamp);
+}
+
+/* --- 11j. smoke + water response ------------------------------------------ */
+track(smokeGain, 'value', PD.smoke.gain, PN.smoke.gain);
+track(smokeMat.uniforms.uColor, 'value', PD.smoke.color, PN.smoke.color);
+track(waterMat.uniforms.uShallow, 'value', PD.water.shallow, PN.water.shallow);
+track(waterMat.uniforms.uDeep, 'value', PD.water.deep, PN.water.deep);
+track(waterMat.uniforms.uSunCol, 'value', PD.water.sun, PN.water.sun);
+track(waterMat.uniforms.uSpecGain, 'value', PD.water.spec, PN.water.spec);
+
+/* --- 11k. UI: button + N key --------------------------------------------- */
+const litBtn = document.getElementById('lit');
+const sndBtn = document.getElementById('snd');
+// declared here, not in §13: setLightingState('day', 0) at the end of this
+// section calls applyLighting(), which paints all three buttons — a `const` in
+// §13 would still be in its temporal dead zone at that point.
+const cmtBtn = document.getElementById('cmt');
+function toggleLighting(dur = LIT_FADE) {
+  return setLightingState(litTo > 0.5 ? 'day' : 'night', dur);
+}
+litBtn.addEventListener('click', () => toggleLighting());
+window.addEventListener('keydown', e => {
+  if (e.key === 'n' || e.key === 'N') { if (!e.repeat) toggleLighting(); }
+});
+setLightingState('day', 0);                 // snap the whole registry to a known state
+
+/* ==========================================================================
+   SECTION 12 — AMBIENT SCORE
+   Synthesised in the page: no audio file to ship or hotlink, and no loop point
+   to splice — a slow four-chord progression with a sparse pentatonic bell over
+   it is generated forever, so it never arrives at a seam. A minor pentatonic
+   melody set is consonant against all four chords, so any note is safe.
+   Autoplay policy: the graph can only start inside a user gesture, so the first
+   click/key anywhere starts it and the corner toggle controls it after that.
+   ========================================================================== */
+const music = (() => {
+  const ROOT = 110;                                     // A2
+  const CHORDS = [                                      // Fmaj7, Cmaj7, Am7, G6
+    [-4, 0, 3, 7, 12], [3, 7, 10, 14, 19], [0, 3, 7, 10, 12], [-2, 2, 5, 7, 14]
+  ];
+  const PENT = [0, 5, 7, 10, 12, 15];                   // A minor pentatonic, two octaves up.
+  // C is taken at +15, not +3: at +3 the bell would land a minor 9th over the
+  // B in Cmaj7/G6, which is the one interval in here that would actually bite.
+  const CH_LEN = 12;                                    // seconds per chord
+  const hz = n => ROOT * Math.pow(2, n / 12);
+  const btn = document.getElementById('snd');
+  let ctx, master, filt, timer, chord = 0, tChord = 0, tBell = 0, on = false;
+  let want = true;                                      // default: the score is meant to play
+
+  /** 2.6 s noise-decay impulse response — a convolver reverb with no asset */
+  function reverb() {
+    const len = Math.floor(ctx.sampleRate * 2.6), buf = ctx.createBuffer(2, len, ctx.sampleRate);
+    for (let c = 0; c < 2; c++) {
+      const d = buf.getChannelData(c);
+      for (let i = 0; i < len; i++)
+        d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 2.6) * (1 - Math.exp(-i / 500));
+    }
+    const cv = ctx.createConvolver(); cv.buffer = buf; return cv;
+  }
+
+  function voice(t, freq, dur, type, amp, atk) {
+    const o = ctx.createOscillator(), g = ctx.createGain();
+    o.type = type; o.frequency.value = freq;
+    o.detune.value = (Math.random() - 0.5) * 8;          // never quite in tune: less synthetic
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(amp, t + atk);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g).connect(filt);
+    o.start(t); o.stop(t + dur + 0.1);
+  }
+
+  function bell(t, freq) {
+    const o = ctx.createOscillator(), h = ctx.createOscillator();
+    const g = ctx.createGain(), hg = ctx.createGain(), p = ctx.createStereoPanner();
+    o.type = h.type = 'sine';
+    o.frequency.value = freq; h.frequency.value = freq * 2.01;   // slightly sharp partial
+    hg.gain.value = 0.16;
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(0.10, t + 0.05);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + 2.9);
+    p.pan.value = Math.random() * 1.2 - 0.6;
+    o.connect(g); h.connect(hg).connect(g); g.connect(p).connect(filt);
+    o.start(t); h.start(t); o.stop(t + 3.1); h.stop(t + 3.1);
+  }
+
+  function schedule() {                                  // look-ahead scheduler, 2 s horizon
+    const now = ctx.currentTime;
+    while (tChord < now + 2) {
+      CHORDS[chord % CHORDS.length].forEach((n, i) =>
+        voice(tChord, hz(i === 0 ? n - 12 : n), CH_LEN + 3.5,
+              i === 0 ? 'sine' : 'triangle', i === 0 ? 0.17 : 0.062, 4.5));
+      chord++; tChord += CH_LEN;
+    }
+    while (tBell < now + 2) {
+      if (Math.random() < 0.7) bell(tBell, hz(PENT[(Math.random() * PENT.length) | 0] + 24));
+      tBell += 1.7 + Math.random() * 2.6;
+    }
+  }
+
+  function build() {
+    ctx = new (window.AudioContext || window.webkitAudioContext)();
+    master = ctx.createGain(); master.gain.value = 0.0001;
+    filt = ctx.createBiquadFilter(); filt.type = 'lowpass';
+    filt.frequency.value = 2300; filt.Q.value = 0.4;     // warm, no glassy top end
+    const dry = ctx.createGain(), wet = ctx.createGain();
+    dry.gain.value = 0.75; wet.gain.value = 0.55;
+    filt.connect(dry).connect(master);
+    filt.connect(reverb()).connect(wet).connect(master);
+    master.connect(ctx.destination);
+    tChord = tBell = ctx.currentTime + 0.5;
+    timer = setInterval(schedule, 700);
+    schedule();
+  }
+
+  const LEVEL = 0.30;                                   // master gain when playing
+
+  function setPlaying(p) {
+    on = p;
+    btn.classList.toggle('off', !p);
+    btn.setAttribute('aria-pressed', String(p));
+    btn.title = p ? 'Music on — click to mute' : 'Music off — click to play';
+  }
+  /** returns false if the browser refused to start audio (no gesture yet) */
+  async function start() {
+    if (on && ctx && ctx.state === 'running') return true;      // idempotent
+    if (!ctx) build();
+    await ctx.resume().catch(() => {});
+    if (ctx.state !== 'running') return false;
+    master.gain.cancelScheduledValues(ctx.currentTime);
+    master.gain.setTargetAtTime(LEVEL, ctx.currentTime, 1.1);   // ~3 s in, no ambush
+    setPlaying(true);
+    console.log(`[music] running, ${ctx.sampleRate} Hz — click the corner glyph to mute`);
+    return true;
+  }
+  function stop() {
+    master.gain.cancelScheduledValues(ctx.currentTime);
+    master.gain.setTargetAtTime(0.0001, ctx.currentTime, 0.35);
+    setPlaying(false);
+    setTimeout(() => { if (!on) ctx.suspend(); }, 1300);
+  }
+  function toggle() {
+    if (on) { want = false; disarm(); stop(); return Promise.resolve(false); }
+    want = true;
+    return start();
+  }
+
+  // The score is ON by default. No browser will let audio start without a user
+  // gesture, so "default on" means: attempt at load, attempt again on the first
+  // activation event of any kind, and keep retrying for half a minute in case the
+  // permission lands late. Events on the glyph are skipped — it has its own
+  // handler, and pointerdown-then-click would toggle twice back to silence.
+  // Muting with the glyph clears the intent for good, so nothing nags.
+  const GESTURES = ['pointerdown', 'pointerup', 'mousedown', 'keydown', 'keyup',
+                    'touchstart', 'touchend', 'click', 'wheel', 'scroll'];
+  let retry = 0, tries = 0, pending = null;
+  const kick = e => { if (!e || e.target !== btn) attempt(); };
+  function attempt() {
+    // one physical click fires pointerdown, mousedown, pointerup AND click, so
+    // without this guard four starts race each other and stack four gain ramps
+    if (!want || pending) return;
+    pending = start().then(live => { pending = null; if (live) disarm(); });
+  }
+  function disarm() {
+    clearInterval(retry); retry = 0;
+    GESTURES.forEach(g => removeEventListener(g, kick, true));
+  }
+  btn.addEventListener('click', toggle);
+  GESTURES.forEach(g => addEventListener(g, kick, true));
+  retry = setInterval(() => (++tries > 12 || !want) ? disarm() : attempt(), 2500);
+  attempt();
+  return { toggle, start, stop, state: () => ctx && ctx.state };
+})();
+window.music = music;      // so the score can be poked from the console if muted
+
+/* ==========================================================================
+   SECTION 13 — COMET STRIKE
+   A summoned one-shot: a nucleus falls straight down the screen, hits the
+   house, and leaves a burning ruin behind.
+
+   TWO REFERENCE FRAMES, ON PURPOSE. The diorama spins (0.14 rad/s), so
+   anything that belongs to the island — debris, fire, the scorch mark, the
+   ruin — is parented to `diorama` and turns with it. The comet itself is
+   parented to `scene`: parented to the diorama its fall line would rotate
+   ~12 deg during the plunge and read as a curve, not a dive. The two frames
+   agree at the impact point only because the house stands on the spin axis,
+   so FX_HIT's x and z are both 0 and diorama-space == world-space there.
+
+   NO LIGHT IS EVER ADDED OR REMOVED. The four FX lights exist from startup at
+   intensity 0, for the same reason §11's night lights do: changing the light
+   COUNT recompiles every material in the scene, and doing that on the frame of
+   the impact is exactly when a hitch is most visible.
+   ========================================================================== */
+
+/* --- 13a. one particle engine, three instances ----------------------------
+   Fire and sparks are additive (they add light), smoke is normal-blended (it
+   blocks light), and blend mode is per-material — so that is two Points
+   objects, plus a third for the comet trail because it lives in world space
+   while the other two spin with the island. All three share this factory and
+   one update loop. Pool slots are handed out from a free-list stack; a spawn
+   that finds the pool saturated is DROPPED rather than stealing a live slot,
+   which for particles is the failure mode nobody can see. */
+function makeFx(count, blending, parent, order) {
+  const geo = new THREE.BufferGeometry();
+  const pos = new Float32Array(count * 3), col = new Float32Array(count * 3),
+        siz = new Float32Array(count), alp = new Float32Array(count);
+  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  geo.setAttribute('aCol',     new THREE.BufferAttribute(col, 3));
+  geo.setAttribute('aSize',    new THREE.BufferAttribute(siz, 1));
+  geo.setAttribute('aAlpha',   new THREE.BufferAttribute(alp, 1));
+  const mat = new THREE.ShaderMaterial({
+    uniforms: { uMap: { value: smokeTex }, uPx: { value: 90 } },
+    vertexShader: `
+      attribute vec3 aCol; attribute float aSize; attribute float aAlpha;
+      uniform float uPx; varying vec3 vC; varying float vA;
+      void main(){ vec4 mv = modelViewMatrix * vec4(position,1.0);
+        gl_Position = projectionMatrix * mv;
+        gl_PointSize = aSize * uPx;          // ortho: gl_PointSize is in PIXELS
+        vC = aCol; vA = aAlpha; }`,
+    fragmentShader: `
+      uniform sampler2D uMap; varying vec3 vC; varying float vA;
+      void main(){ float a = texture2D(uMap, gl_PointCoord).a * vA;
+        if (a < 0.01) discard; gl_FragColor = vec4(vC, a); }`,
+    transparent: true, depthWrite: false, blending
+  });
+  const pts = new THREE.Points(geo, mat);
+  pts.name = 'fxParticles';
+  pts.frustumCulled = false;            // the pool's bounding sphere is stale by design
+  pts.renderOrder = order;
+  parent.add(pts);
+  const P = { pts, mat, geo, count, pos, col, siz, alp,
+    vel: new Float32Array(count * 3), age: new Float32Array(count),
+    life: new Float32Array(count), s0: new Float32Array(count), s1: new Float32Array(count),
+    c0: new Float32Array(count * 3), c1: new Float32Array(count * 3),
+    pk: new Float32Array(count), grav: new Float32Array(count), drag: new Float32Array(count),
+    alive: new Uint8Array(count), free: new Int32Array(count), freeN: count, live: 0, dirty: false };
+  for (let i = 0; i < count; i++) P.free[i] = i;
+  return P;
+}
+
+/** spawn one particle. `o` carries position, velocity, life, size ramp,
+ *  colour ramp, peak alpha, gravity (negative = buoyant) and drag-per-second. */
+function fxSpawn(P, o) {
+  if (P.freeN === 0) return -1;                 // saturated: drop it, see 13a
+  const i = P.free[--P.freeN];
+  P.alive[i] = 1; P.live++;
+  const i3 = i * 3;
+  P.pos[i3] = o.x; P.pos[i3 + 1] = o.y; P.pos[i3 + 2] = o.z;
+  P.vel[i3] = o.vx; P.vel[i3 + 1] = o.vy; P.vel[i3 + 2] = o.vz;
+  P.c0[i3] = o.c0[0]; P.c0[i3 + 1] = o.c0[1]; P.c0[i3 + 2] = o.c0[2];
+  P.c1[i3] = o.c1[0]; P.c1[i3 + 1] = o.c1[1]; P.c1[i3 + 2] = o.c1[2];
+  P.col[i3] = o.c0[0]; P.col[i3 + 1] = o.c0[1]; P.col[i3 + 2] = o.c0[2];
+  P.age[i] = 0; P.life[i] = o.life; P.s0[i] = o.s0; P.s1[i] = o.s1;
+  P.siz[i] = o.s0; P.pk[i] = o.pk; P.grav[i] = o.grav; P.drag[i] = o.drag;
+  P.alp[i] = 0; P.dirty = true;
+  return i;
+}
+
+const FX_RISE = 0.12;                     // fraction of life spent fading IN
+function fxUpdate(P, dt) {
+  if (!P.live) return;
+  for (let i = 0; i < P.count; i++) {
+    if (!P.alive[i]) continue;
+    const i3 = i * 3;
+    P.age[i] += dt;
+    const u = P.age[i] / P.life[i];
+    if (u >= 1) {                                  // retire the slot
+      P.alive[i] = 0; P.alp[i] = 0; P.free[P.freeN++] = i; P.live--;
+      continue;
+    }
+    P.vel[i3 + 1] -= P.grav[i] * dt;
+    const d = Math.pow(P.drag[i], dt);             // exponential: frame-rate independent
+    P.vel[i3] *= d; P.vel[i3 + 1] *= d; P.vel[i3 + 2] *= d;
+    P.pos[i3]     += P.vel[i3] * dt;
+    P.pos[i3 + 1] += P.vel[i3 + 1] * dt;
+    P.pos[i3 + 2] += P.vel[i3 + 2] * dt;
+    P.siz[i] = P.s0[i] + (P.s1[i] - P.s0[i]) * u;
+    for (let k = 0; k < 3; k++) P.col[i3 + k] = P.c0[i3 + k] + (P.c1[i3 + k] - P.c0[i3 + k]) * u;
+    const a = u < FX_RISE ? u / FX_RISE : (1 - u) / (1 - FX_RISE);
+    P.alp[i] = a * a * P.pk[i];
+  }
+  P.dirty = true;
+}
+function fxFlush(P) {
+  if (!P.dirty) return;
+  P.geo.attributes.position.needsUpdate = true;
+  P.geo.attributes.aCol.needsUpdate = true;
+  P.geo.attributes.aSize.needsUpdate = true;
+  P.geo.attributes.aAlpha.needsUpdate = true;
+  P.dirty = false;
+}
+function fxClear(P) {
+  for (let i = 0; i < P.count; i++) { P.alive[i] = 0; P.alp[i] = 0; P.free[i] = i; }
+  P.freeN = P.count; P.live = 0; P.dirty = true;
+}
+
+const fxTrail = makeFx(340, THREE.AdditiveBlending, scene,   3);   // world space
+const fxFire  = makeFx(560, THREE.AdditiveBlending, diorama, 3);   // island space
+const fxSmoke = makeFx(220, THREE.NormalBlending,   diorama, 2);   // under the fire
+function fxSetPx() {
+  const px = pxPerUnit();
+  fxTrail.mat.uniforms.uPx.value = fxFire.mat.uniforms.uPx.value = fxSmoke.mat.uniforms.uPx.value = px;
+}
+
+/* --- 13b. the comet -------------------------------------------------------- */
+const HIT = new THREE.Vector3(...FX_HIT);
+// Fall line, derived from the CAMERA basis rather than a world direction, so
+// the dive is straight down the screen at any aspect ratio: screen-up plus a
+// touch of screen-right. camera.quaternion is already final here (§1 lookAt).
+const FX_UP    = new THREE.Vector3(0, 1, 0).applyQuaternion(camera.quaternion);
+const FX_RIGHT = new THREE.Vector3(1, 0, 0).applyQuaternion(camera.quaternion);
+const FX_DIR   = FX_UP.clone().addScaledVector(FX_RIGHT, FX_LEAN).normalize();
+const FX_START = HIT.clone().addScaledVector(FX_DIR, FX_DIST);
+
+const comet = new THREE.Group(); comet.name = 'comet';
+scene.add(comet);
+// The GROUP is never hidden — cometLight hangs off it, and an invisible parent
+// means projectObject() never reaches the light, which is a light-count change
+// and a full material recompile on the frame you press the button. Only the
+// visible body is toggled; the light is parked at intensity 0 instead.
+const cometHead = new THREE.Mesh(
+  new THREE.IcosahedronGeometry(FX_HEAD_R, 0),
+  std(0x241408, { roughness: 0.95, emissive: 0xff8c30, emissiveIntensity: 2.4 }));
+cometHead.castShadow = false;             // it is outside the fitted shadow frustum anyway
+comet.add(cometHead);
+const cometBody = [cometHead];
+for (const [s, c, op] of [[1.7, 0xffd9a0, 0.95], [3.6, 0xff8a3c, 0.40]]) {
+  const g = new THREE.Sprite(new THREE.SpriteMaterial({
+    map: smokeTex, color: c, transparent: true, opacity: op,
+    depthWrite: false, fog: false, blending: THREE.AdditiveBlending }));
+  g.scale.setScalar(s); g.renderOrder = 3; comet.add(g); cometBody.push(g);
+}
+const cometShow = v => { for (const o of cometBody) o.visible = v; };
+cometShow(false);
+const cometLight = new THREE.PointLight(0xffab5c, 0, 13, 1.4);
+cometLight.castShadow = false; cometLight.name = 'cometGlow';
+comet.add(cometLight);
+
+/* --- 13c. impact: flash, shockwave, scorch --------------------------------- */
+const flashLight = new THREE.PointLight(FX_FLASH[0], 0, 16, 1.5);
+flashLight.castShadow = false; flashLight.name = 'blastFlash';
+flashLight.position.copy(HIT); diorama.add(flashLight);
+
+const fireLights = [];
+for (const [x, z] of [[0.55, 0.35], [-0.60, -0.45]]) {
+  const p = new THREE.PointLight(FX_FIRE_L[0], 0, FX_FIRE_L[2], 1.5);
+  p.position.set(x, 0.55, z); p.castShadow = false; p.name = 'fireGlow';
+  diorama.add(p); fireLights.push(p);
+}
+
+const shock = new THREE.Mesh(new THREE.RingGeometry(0.86, 1.0, 56),
+  new THREE.MeshBasicMaterial({ color: 0xffd6a0, transparent: true, opacity: 0,
+    side: THREE.DoubleSide, depthWrite: false, fog: false, blending: THREE.AdditiveBlending }));
+shock.rotation.x = -Math.PI / 2; shock.position.y = 0.06;
+shock.renderOrder = 3; shock.visible = false; diorama.add(shock);
+
+const scorchTex = (() => {
+  const c = document.createElement('canvas'); c.width = c.height = 128;
+  const x = c.getContext('2d');
+  const g = x.createRadialGradient(64, 64, 0, 64, 64, 64);
+  g.addColorStop(0.00, 'rgba(255,255,255,1)');
+  g.addColorStop(0.42, 'rgba(255,255,255,0.92)');
+  g.addColorStop(0.74, 'rgba(255,255,255,0.42)');
+  g.addColorStop(1.00, 'rgba(255,255,255,0)');
+  x.fillStyle = g; x.fillRect(0, 0, 128, 128);
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
+})();
+const scorch = new THREE.Mesh(new THREE.CircleGeometry(FX_SCORCH, 44),
+  new THREE.MeshBasicMaterial({ color: 0x140f0a, alphaMap: scorchTex, transparent: true,
+    depthWrite: false, opacity: 0.92 }));
+scorch.rotation.x = -Math.PI / 2; scorch.position.y = 0.016;
+scorch.renderOrder = 1; scorch.visible = false; diorama.add(scorch);
+
+/* --- 13d. debris ----------------------------------------------------------- */
+// Three InstancedMeshes so the 86 chunks cost 3 draw calls and still carry the
+// house's own materials — roof tile, stucco, framing timber. Each piece runs
+// simple ballistics with a bounce, and where it comes to rest depends on what
+// it lands on: the island floor, the riverbed (it sinks), or nothing at all
+// (past the island's cut edge it keeps falling and is scaled to zero).
+const debris = [];
+const debrisMeshes = [];
+const dummyFx = new THREE.Object3D();
+{
+  const specs = [[M.terracotta, FX_DEBRIS[0], 0.26], [M.wall, FX_DEBRIS[1], 0.30],
+                 [M.timber, FX_DEBRIS[2], 0.40]];
+  for (const [mat, n, big] of specs) {
+    const im = new THREE.InstancedMesh(box(1, 1, 1), mat, n);
+    im.castShadow = true; im.receiveShadow = true;
+    im.name = 'debris:' + (mat === M.terracotta ? 'tile' : mat === M.wall ? 'stucco' : 'timber');
+    im.visible = false; im.frustumCulled = false;
+    diorama.add(im); debrisMeshes.push(im);
+    for (let i = 0; i < n; i++) {
+      const sx = big * (0.45 + Math.random() * 0.9),
+            sy = big * (0.30 + Math.random() * 0.7),
+            sz = big * (0.45 + Math.random() * 0.9);
+      debris.push({ im, i, sc: new THREE.Vector3(sx, sy, sz),
+        p: new THREE.Vector3(), v: new THREE.Vector3(),
+        q: new THREE.Quaternion(), axis: new THREE.Vector3(0, 1, 0), spin: 0,
+        rest: Math.max(sx, sy, sz) * 0.42, settled: true, gone: true });
+    }
+  }
+}
+/** uniform direction on the unit sphere (rejection-free) */
+function rndDir(out) {
+  const z = Math.random() * 2 - 1, a = Math.random() * Math.PI * 2, r = Math.sqrt(1 - z * z);
+  return out.set(r * Math.cos(a), z, r * Math.sin(a));
+}
+const inRiver = (x, z) => x > -RV_A && x < RV_A && Math.abs(z - rvCentre(x)) < rvHalf(x);
+
+function debrisLaunch() {
+  for (const d of debris) {
+    d.p.copy(HIT); rndDir(d.v);
+    d.p.addScaledVector(d.v, 0.35 + Math.random() * 0.45);
+    rndDir(d.v);
+    d.v.y = Math.abs(d.v.y) * 0.9 + 0.35;              // everything goes UP first
+    d.v.multiplyScalar(3.6 + Math.random() * 7.4);
+    d.axis.set(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).normalize();
+    d.spin = 5 + Math.random() * 16;
+    d.q.identity(); d.settled = false; d.gone = false;
+  }
+  for (const im of debrisMeshes) im.visible = true;
+  debrisWrite();
+}
+const spinQ = new THREE.Quaternion();
+function debrisStep(dt) {
+  let moving = 0;
+  for (const d of debris) {
+    if (d.gone || d.settled) continue;
+    moving++;
+    d.v.y -= FX_G * dt;
+    d.p.addScaledVector(d.v, dt);
+    spinQ.setFromAxisAngle(d.axis, d.spin * dt); d.q.multiply(spinQ);
+    const overIsland = inIsland(d.p.x, d.p.z);
+    if (!overIsland) {                                  // off the cut edge: keep falling
+      if (d.p.y < -3) { d.gone = true; d.settled = true; }
+      continue;
+    }
+    const floor = inRiver(d.p.x, d.p.z) ? RV_DEEP - 0.03 : 0;
+    const rest = floor + d.rest;
+    if (d.p.y <= rest) {
+      d.p.y = rest;
+      if (Math.abs(d.v.y) < 0.55) { d.v.set(0, 0, 0); d.spin = 0; d.settled = true; }
+      else { d.v.y = -d.v.y * FX_BOUNCE; d.v.x *= 0.62; d.v.z *= 0.62; d.spin *= 0.55; }
+    }
+  }
+  debrisWrite();
+  return moving;
+}
+function debrisWrite() {
+  for (const d of debris) {
+    dummyFx.position.copy(d.p); dummyFx.quaternion.copy(d.q);
+    dummyFx.scale.copy(d.sc);
+    if (d.gone) dummyFx.scale.setScalar(0);
+    dummyFx.updateMatrix();
+    d.im.setMatrixAt(d.i, dummyFx.matrix);
+  }
+  for (const im of debrisMeshes) im.instanceMatrix.needsUpdate = true;
+}
+
+debrisWrite();                            // all-zero instanceMatrix by default; stamp it once
+
+/* --- 13e. the ruin left standing ------------------------------------------ */
+// Built once, hidden until the strike, and baked on the spot: bake() runs on any
+// root at any time, and the diorama's own pass is long done, so this merges into
+// its own 3 buckets instead of being folded into the island's.
+const ruin = new THREE.Group(); ruin.name = 'ruin'; diorama.add(ruin);
+{
+  const jag = () => THREE.MathUtils.randFloatSpread(0.07);
+  // broken stone plinth: the course the house stood on, with the corners blown out
+  for (const [x, z, w, d, hf] of [[-0.35, HZ - 0.17, HX * 1.15, 0.34, 0.90],
+                                  [HX - 0.17, 0.25, 0.34, HZ * 1.25, 0.78],
+                                  [0.55, -(HZ - 0.17), HX * 0.85, 0.34, 1.00],
+                                  [-(HX - 0.17), -0.50, 0.34, HZ * 0.72, 0.62]])
+    put(ruin, box(w, FOUND_H * hf, d), M.stone, x, FOUND_H * hf / 2, z);
+  // stucco wall stubs, snapped off at random heights
+  for (const [x, z, w, d, h] of [[-1.45, HZ - 0.08, 0.72, 0.16, 0.62], [0.22, HZ - 0.08, 0.50, 0.16, 0.27],
+                                 [HX - 0.08, 0.92, 0.16, 0.80, 0.74], [HX - 0.08, -0.72, 0.16, 0.52, 0.33],
+                                 [-(HX - 0.08), 0.42, 0.16, 0.92, 0.49], [0.88, -(HZ - 0.08), 0.84, 0.16, 0.41]])
+    put(ruin, box(w, h, d), M.wall, x, FOUND_H + h / 2, z, jag(), 0, jag());
+  // charred framing: three stumps still standing, two beams down across the floor
+  for (const [x, z, h, t] of [[-1.20, 0.50, 1.15, 0.22], [1.35, -0.40, 0.86, -0.17], [0.10, 1.05, 0.60, 0.30]])
+    put(ruin, box(0.13, h, 0.13), M.timber, x, FOUND_H + h / 2 * Math.cos(t), z, 0, 0, t);
+  put(ruin, box(2.30, 0.13, 0.13), M.timber, 0.15, FOUND_H + 0.07, 0.35, 0, 0.42, 0.03);
+  put(ruin, box(1.70, 0.12, 0.12), M.timber, -0.40, FOUND_H + 0.06, -0.55, 0, -0.75, -0.04);
+  // rubble heaps, so the floor is not a clean slab
+  for (let i = 0; i < 6; i++) {
+    const a = i * 1.047 + 0.4, r = 0.75 + Math.random() * 1.35, s = 0.22 + Math.random() * 0.26;
+    put(ruin, box(s * 1.4, s, s * 1.2), M.stoneDk,
+        Math.cos(a) * r, FOUND_H + s / 2, Math.sin(a) * r, jag(), a, jag());
+  }
+}
+const ruinBuckets = bake(ruin);
+ruin.visible = false;
+
+/* --- 13f. the state machine ----------------------------------------------- */
+// housePieces is collected AFTER §11h, so it catches every merged bucket plus
+// the roof-tile InstancedMesh. Note it holds MESHES, not the `house` group:
+// hiding the group would hide the four window PointLights parented to it, and
+// a light dropping out of the render state is a light-count change — the one
+// thing this section is built to avoid. Their intensity is zeroed instead.
+const housePieces = [];
+house.traverse(o => { if (o.isMesh || o.isInstancedMesh) housePieces.push(o); });
+
+let fxState = 'idle';                     // idle | fall | wrecked
+let fxT = 0;                              // seconds inside the current state
+let fireAcc = 0, smokeAcc = 0;
+const fxHeadPrev = new THREE.Vector3();
+const fxTmp = new THREE.Vector3();
+
+const FIRE_C0 = [1.00, 0.74, 0.30], FIRE_C1 = [0.62, 0.10, 0.02];
+const SPARK_C0 = [1.00, 0.92, 0.62], SPARK_C1 = [0.85, 0.16, 0.03];
+const SMOKE_C0 = [0.14, 0.12, 0.11], SMOKE_C1 = [0.36, 0.34, 0.32];
+const TRAIL_C0 = [1.00, 0.86, 0.58], TRAIL_C1 = [0.50, 0.10, 0.02];
+
+/** fire + smoke plume at the crater. `level` 1 = full blaze, FX_SMOULD = embers. */
+function plume(dt, level) {
+  fireAcc += dt * 96 * level;
+  while (fireAcc >= 1) {
+    fireAcc -= 1;
+    const a = Math.random() * 6.2832, r = Math.random() * (0.35 + 1.25 * Math.sqrt(level));
+    fxSpawn(fxFire, {
+      x: Math.cos(a) * r, y: 0.10 + Math.random() * 0.30, z: Math.sin(a) * r,
+      vx: Math.cos(a) * 0.45 * Math.random(), vy: 1.0 + Math.random() * 1.9 * level,
+      vz: Math.sin(a) * 0.45 * Math.random(),
+      life: 0.50 + Math.random() * 0.75, s0: 0.30 + 0.22 * level, s1: 0.80 + 0.35 * level,
+      c0: FIRE_C0, c1: FIRE_C1, pk: 0.55 + 0.35 * level, grav: -1.5, drag: 0.42
+    });
+  }
+  smokeAcc += dt * 17 * (0.45 + 0.55 * level);
+  while (smokeAcc >= 1) {
+    smokeAcc -= 1;
+    const a = Math.random() * 6.2832, r = Math.random() * 1.1;
+    fxSpawn(fxSmoke, {
+      x: Math.cos(a) * r, y: 0.7 + Math.random() * 0.6, z: Math.sin(a) * r,
+      vx: Math.cos(a) * 0.30, vy: 0.85 + Math.random() * 1.0, vz: Math.sin(a) * 0.30,
+      life: 2.1 + Math.random() * 1.9, s0: 0.55, s1: 1.9 + Math.random() * 0.9,
+      c0: SMOKE_C0, c1: SMOKE_C1, pk: 0.30 + 0.26 * level, grav: -0.55, drag: 0.55
+    });
+  }
+}
+
+function fxImpact() {
+  for (const m of housePieces) m.visible = false;
+  smoke.visible = false;                            // no chimney on a house with no chimney
+  scorch.visible = ruin.visible = true;
+  shock.visible = true; shock.scale.setScalar(0.55);
+  shock.material.opacity = 0.95;
+  flashLight.intensity = FX_FLASH[1];
+  cometShow(false); cometLight.intensity = 0;
+  debrisLaunch();
+  // the fireball itself: one burst, radial, plus hard sparks and a smoke cap
+  for (let k = 0; k < 150; k++) {
+    rndDir(fxTmp); const sp = 2.2 + Math.random() * 7.5;
+    fxSpawn(fxFire, {
+      x: HIT.x + fxTmp.x * 0.4, y: HIT.y + fxTmp.y * 0.4, z: HIT.z + fxTmp.z * 0.4,
+      vx: fxTmp.x * sp, vy: fxTmp.y * sp * 0.75 + 1.6, vz: fxTmp.z * sp,
+      life: 0.42 + Math.random() * 0.85, s0: 0.55 + Math.random() * 0.55, s1: 1.5,
+      c0: [1, 0.95, 0.78], c1: FIRE_C1, pk: 1.0, grav: -0.6, drag: 0.10
+    });
+  }
+  for (let k = 0; k < 72; k++) {
+    rndDir(fxTmp); const sp = 5 + Math.random() * 11;
+    fxSpawn(fxFire, {
+      x: HIT.x, y: HIT.y, z: HIT.z,
+      vx: fxTmp.x * sp, vy: Math.abs(fxTmp.y) * sp * 0.9 + 2.2, vz: fxTmp.z * sp,
+      life: 1.1 + Math.random() * 1.4, s0: 0.13, s1: 0.03,
+      c0: SPARK_C0, c1: SPARK_C1, pk: 1.0, grav: 6.5, drag: 0.72
+    });
+  }
+  for (let k = 0; k < 40; k++) {
+    rndDir(fxTmp);
+    fxSpawn(fxSmoke, {
+      x: HIT.x + fxTmp.x, y: HIT.y + Math.abs(fxTmp.y) * 0.8, z: HIT.z + fxTmp.z,
+      vx: fxTmp.x * 1.5, vy: 1.2 + Math.random() * 1.5, vz: fxTmp.z * 1.5,
+      life: 2.6 + Math.random() * 2.0, s0: 0.9, s1: 3.2,
+      c0: SMOKE_C0, c1: SMOKE_C1, pk: 0.42, grav: -0.5, drag: 0.5
+    });
+  }
+  fxState = 'wrecked'; fxT = 0;
+  cmtSetUI();
+}
+
+function fxSummon() {
+  if (fxState !== 'idle') return false;
+  comet.position.copy(FX_START); fxHeadPrev.copy(FX_START);
+  cometShow(true);
+  fxState = 'fall'; fxT = 0;
+  cmtSetUI();
+  return true;
+}
+
+function fxRebuild() {
+  if (fxState !== 'wrecked') return false;
+  for (const m of housePieces) m.visible = true;
+  smoke.visible = true;
+  scorch.visible = ruin.visible = shock.visible = false;
+  for (const im of debrisMeshes) im.visible = false;
+  for (const d of debris) { d.settled = true; d.gone = true; }
+  fxClear(fxTrail); fxClear(fxFire); fxClear(fxSmoke);
+  fxFlush(fxTrail); fxFlush(fxFire); fxFlush(fxSmoke);
+  flashLight.intensity = 0;
+  for (const p of fireLights) p.intensity = 0;
+  cometShow(false); cometLight.intensity = 0;
+  fireAcc = smokeAcc = 0;
+  fxState = 'idle'; fxT = 0;
+  applyLighting(lightT);                  // hand the windows back to the day/night rig
+  cmtSetUI();
+  return true;
+}
+
+function updateFX(dt) {
+  if (fxState === 'fall') {
+    fxT += dt;
+    const u = Math.min(fxT / FX_FALL, 1);
+    fxHeadPrev.copy(comet.position);
+    comet.position.copy(HIT).addScaledVector(FX_DIR, FX_DIST * (1 - Math.pow(u, FX_EASE)));
+    cometHead.rotation.set(fxT * 2.1, fxT * 3.3, 0);
+    cometLight.intensity = 6 + 26 * u * u;
+    // Trail: seeded ALONG the segment just travelled, not at the head. By the
+    // last frames the nucleus covers ~0.35 units per frame, and a one-per-frame
+    // trail would come out as a dotted line.
+    for (let k = 0; k < 4; k++) {
+      fxTmp.lerpVectors(fxHeadPrev, comet.position, (k + Math.random()) / 4);
+      fxSpawn(fxTrail, {
+        x: fxTmp.x + THREE.MathUtils.randFloatSpread(0.10),
+        y: fxTmp.y + THREE.MathUtils.randFloatSpread(0.10),
+        z: fxTmp.z + THREE.MathUtils.randFloatSpread(0.10),
+        vx: THREE.MathUtils.randFloatSpread(0.5), vy: THREE.MathUtils.randFloatSpread(0.4) + 0.3,
+        vz: THREE.MathUtils.randFloatSpread(0.5),
+        life: 0.40 + Math.random() * 0.55, s0: 0.34 + Math.random() * 0.30, s1: 0.05,
+        c0: TRAIL_C0, c1: TRAIL_C1, pk: 0.95, grav: -0.4, drag: 0.35
+      });
+    }
+    if (u >= 1) fxImpact();
+  } else if (fxState === 'wrecked') {
+    fxT += dt;
+    // flash: a hard spike that is gone in FX_FLASH[2] seconds
+    if (flashLight.intensity > 0) {
+      const k = Math.max(1 - fxT / FX_FLASH[2], 0);
+      flashLight.intensity = FX_FLASH[1] * k * k;
+    }
+    // shockwave ring on the ground
+    if (shock.visible) {
+      const k = fxT / 0.85;
+      if (k >= 1) shock.visible = false;
+      else { shock.scale.setScalar(0.55 + k * 3.4); shock.material.opacity = 0.95 * (1 - k) * (1 - k); }
+    }
+    debrisStep(dt);
+    // blaze for FX_BURN seconds, then settle to a smoulder that never quite dies
+    const level = fxT < FX_BURN ? 1
+      : Math.max(FX_SMOULD, 1 - (1 - FX_SMOULD) * Math.min((fxT - FX_BURN) / 5, 1));
+    plume(dt, level);
+    const flick = 0.78 + 0.22 * Math.sin(fxT * 11.3) * Math.sin(fxT * 4.1 + 1.7);
+    for (let i = 0; i < fireLights.length; i++)
+      fireLights[i].intensity = FX_FIRE_L[1] * level * (i ? 2 - flick : flick);
+    // A destroyed house has no lit windows, and applyLighting() would happily put
+    // them back on the next day/night toggle. Re-zero every frame instead of
+    // special-casing the tween registry.
+    M.glass.emissiveIntensity = 0;
+    for (const p of winLights) p.intensity = 0;
+    if (fxT > 1.0 && cmtBtn.disabled) cmtSetUI();
+  }
+  fxUpdate(fxTrail, dt); fxUpdate(fxFire, dt); fxUpdate(fxSmoke, dt);
+  fxFlush(fxTrail);      fxFlush(fxFire);      fxFlush(fxSmoke);
+}
+
+/* --- 13g. UI: button + C key ---------------------------------------------- */
+function cmtSetUI() {
+  const ruined = fxState === 'wrecked';
+  cmtBtn.disabled = fxState === 'fall' || (ruined && fxT <= 1.0);
+  cmtBtn.textContent = ruined ? '↻' : '☄';
+  cmtBtn.classList.toggle('ruin', ruined);
+  cmtBtn.title = ruined ? 'Rebuild the house (or press C)' : 'Summon a comet (or press C)';
+  cmtBtn.setAttribute('aria-label', ruined ? 'Rebuild the house' : 'Summon a comet strike on the house');
+}
+cmtBtn.addEventListener('click', () => { fxState === 'wrecked' ? fxRebuild() : fxSummon(); });
+window.addEventListener('keydown', e => {
+  if ((e.key === 'c' || e.key === 'C') && !e.repeat && !cmtBtn.disabled)
+    fxState === 'wrecked' ? fxRebuild() : fxSummon();
+});
+cmtSetUI();
 
 /* ==========================================================================
    RESIZE / LOOP
@@ -1101,6 +2757,9 @@ function pxPerUnit() {
   return (window.innerHeight * renderer.getPixelRatio()) / (viewSize * 2);
 }
 smokeMat.uniforms.uPx.value = pxPerUnit();
+fxSetPx();
+// gl_PointSize is in physical pixels, so the star sizes have to know the DPR
+stars.material.uniforms.uDpr.value = renderer.getPixelRatio();
 
 window.addEventListener('resize', () => {
   aspect = window.innerWidth / window.innerHeight;
@@ -1109,17 +2768,31 @@ window.addEventListener('resize', () => {
   camera.updateProjectionMatrix();
   renderer.setSize(window.innerWidth, window.innerHeight);
   smokeMat.uniforms.uPx.value = pxPerUnit();
+  fxSetPx();
+  stars.material.uniforms.uDpr.value = renderer.getPixelRatio();
+  placeMoon();          // the moon's x is clamped against camera.right; that just moved
 });
 
 const clock = new THREE.Clock();
-const hud = document.getElementById('hud');
 let reported = false;
 
 function animate() {
   requestAnimationFrame(animate);
   const dt = Math.min(clock.getDelta(), 0.05);
   diorama.rotation.y += dt * 0.14;
+  updateLighting(dt);
+  if (lightT > 0.02) {
+    stars.material.uniforms.uTime.value += dt;   // twinkle + drift only when visible
+    // Camera-parented, so a group rotation would swing the bank out of frame.
+    // Drift each sprite sideways instead and wrap it round to the far edge.
+    for (const s of clouds.children) {
+      s.position.x += dt * 0.19;                 // ~1 frame-width every 90 s
+      if (s.position.x > CLOUD_WRAP) s.position.x -= CLOUD_WRAP * 2;
+    }
+  }
   updateSmoke(dt);
+  updateFX(dt);
+  updateWater();
   renderer.render(scene, camera);
 
   if (!reported) {
@@ -1128,13 +2801,16 @@ function animate() {
     scene.traverse(o => { if (o.isMesh || o.isPoints) objects++; });
     const msg =
       `renderable objects (scene draw calls) : ${objects}\n` +
-      `  merged material buckets            : ${bucketCount}\n` +
+      `  merged material buckets            : ${bucketCount}  (house ${houseBuckets} of them, merged separately so §13 can hide it) + ruin ${ruinBuckets}\n` +
       `  InstancedMesh                      : ${instanced.length}  (${instanced.map(m => m.name + ':' + m.count).join(', ')})\n` +
-      `renderer.info.render.calls           : ${renderer.info.render.calls}  (incl. shadow + transmission pre-passes)\n` +
+      `renderer.info.render.calls           : ${renderer.info.render.calls}  (incl. shadow, transmission and fluid-sim passes)\n` +
       `triangles                            : ${renderer.info.render.triangles}\n` +
-      `shadow frustum half-extent           : ${sphere.radius.toFixed(2)}`;
-    hud.textContent = msg;
-    console.log(msg);
+      `river fluid grid                     : ${SIM_W} x ${SIM_H}  (wave eq, C2=${simMat.uniforms.uC2.value}, flow=${simMat.uniforms.uFlow.value} uv/s)\n` +
+      `shadow frustum half-extent           : ${sphere.radius.toFixed(2)}\n` +
+      `lighting                             : ${tracks.length} tracked values, t=${lightT}  (N or the sun glyph toggles)\n` +
+      `  extra lights (always resident)     : ${winLights.length} window point + ${headLights.length} headlamp spot + ${2 + fireLights.length} comet/blast/fire, at 0 intensity when idle\n` +
+      `  comet FX pools                     : trail ${fxTrail.count} / fire ${fxFire.count} / smoke ${fxSmoke.count} particles, ${debris.length} debris in ${debrisMeshes.length} InstancedMesh`;
+    console.log(msg);                       // diagnostics live in the console, not on the page
   }
 }
 animate();
