@@ -1,0 +1,1143 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Low-Poly Isometric Village House — High-Fidelity Pass</title>
+<style>
+  html, body { margin: 0; padding: 0; overflow: hidden; background: #f6efe6; }
+  canvas { display: block; }
+  #hud { position: fixed; left: 10px; bottom: 8px; font: 11px/1.5 ui-monospace, monospace;
+         color: #6b5b4b; white-space: pre; pointer-events: none; }
+</style>
+</head>
+<body>
+<div id="hud"></div>
+
+<!-- NOTE: upgraded from r128 -> 0.180.0.
+     r128's MeshPhysicalMaterial has NO `ior` and NO `thickness` (verified), so section 3's
+     glass spec (transmission/roughness/thickness/ior) is literally unimplementable there.
+     0.180.0 also gives BufferGeometryUtils.mergeGeometries, needed for the <50 draw call budget. -->
+<script type="importmap">
+{ "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.180.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.180.0/examples/jsm/"
+} }
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+
+/* ==========================================================================
+   0. DIMENSIONS  (single source of truth — every section derives from these)
+   ========================================================================== */
+const WALL_T      = 0.15;                 // wall thickness == window/door reveal depth (spec §2)
+const HX          = 1.8;                  // outer half-width  (X)
+const HZ          = 1.5;                  // outer half-depth  (Z)
+const WALL_H      = 2.4;
+const FOUND_H     = 0.30;                 // stone foundation course height (spec §2)
+
+const EAVE        = 0.5;                  // roof overhang past the wall
+const ROOF_HALF   = HZ + EAVE;            // 2.0  half-span of the gable cross-section
+const ROOF_RISE   = 1.7;
+const ROOF_T      = 0.16;                 // roof SLAB thickness (chevron shell, not a solid prism)
+const ROOF_M      = ROOF_RISE / ROOF_HALF;// 0.85 slope
+const ROOF_A      = Math.atan(ROOF_M);    // 0.7045 rad = 40.36 deg
+const ROOF_LEN    = HX * 2 + EAVE * 2;    // 4.6  extrusion length, along X
+const ROOF_SLOPE_L= Math.hypot(ROOF_HALF, ROOF_RISE); // 2.6249 rafter length
+
+// Place the roof so its UNDERSIDE lands exactly on the wall top at |z| = HZ.
+const ROOF_Y      = WALL_H - ((ROOF_RISE - ROOF_T) - ROOF_M * HZ);   // 2.135
+const roofOuterY  = z => ROOF_Y + ROOF_RISE - ROOF_M * Math.abs(z);  // peak 3.835
+const roofInnerY  = z => ROOF_Y + (ROOF_RISE - ROOF_T) - ROOF_M * Math.abs(z); // 2.40 @ |z|=1.5
+const GABLE_APEX  = roofInnerY(0) - 0.02;                            // 3.655
+
+const WIN_W = 0.62, WIN_H = 0.90, WIN_Y = 1.60;   // wall opening (not the frame)
+const DOOR_W = 0.95, DOOR_Y0 = FOUND_H, DOOR_Y1 = 2.05;
+
+const GROUND_R = 5.72, GROUND_ROT = Math.PI / 6;
+const CH_X = -1.05, CH_Z = 0.60, CH_S = 0.60;     // chimney centre + footprint
+
+/* ==========================================================================
+   1. RENDERER / CAMERA
+   ========================================================================== */
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0xf6efe6);
+
+const viewSize = 6.2;
+let aspect = window.innerWidth / window.innerHeight;
+const camera = new THREE.OrthographicCamera(-viewSize*aspect, viewSize*aspect, viewSize, -viewSize, 0.1, 200);
+camera.position.set(13, 12, 13);
+camera.lookAt(0, 1.7, 0);
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;          // spec §9
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+document.body.appendChild(renderer.domElement);
+
+/* ==========================================================================
+   2. MATERIALS  (spec §8 — per-part roughness / metalness tuning)
+   ========================================================================== */
+function std(color, o) {
+  return new THREE.MeshStandardMaterial(Object.assign({ color, flatShading: true }, o));
+}
+const M = {
+  // walls: roughness .85 / metalness 0  (spec §8, literal)
+  wall:      std(0xf1e0c4, { roughness: 0.85, metalness: 0.0 }),
+  wallAO:    std(0xb9a488, { roughness: 0.95, metalness: 0.0 }),   // §8 seam-darkening gaskets
+  interior:  std(0x2e2318, { roughness: 1.0,  metalness: 0.0, side: THREE.BackSide }),
+
+  // roof tiles: roughness .6  (spec §8, literal) — shared by slab, ridge cap, tiles
+  terracotta:std(0xc4664a, { roughness: 0.60, metalness: 0.0 }),
+  potClay:   std(0x8e4632, { roughness: 0.70, metalness: 0.0 }),
+
+  timber:    std(0x4b3220, { roughness: 0.90, metalness: 0.0 }),   // §2 exposed framing, dark brown
+  woodMid:   std(0x7c5334, { roughness: 0.88, metalness: 0.0 }),   // door planks, shutters
+  woodLt:    std(0xa97c4e, { roughness: 0.85, metalness: 0.0 }),   // fence, flower box
+  trim:      std(0xf7efe0, { roughness: 0.75, metalness: 0.0 }),   // mullions, sills
+
+  // metal hardware: metalness .8 / roughness .3  (spec §8, literal)
+  metal:     std(0x3b3b40, { roughness: 0.30, metalness: 0.80 }),
+
+  stone:     std(0xc3b49a, { roughness: 0.92, metalness: 0.0 }),
+  stoneDk:   std(0x8f8069, { roughness: 0.95, metalness: 0.0 }),
+
+  soil:      std(0x4a3524, { roughness: 1.0,  metalness: 0.0 }),
+  dirt:      std(0x9c7b55, { roughness: 1.0,  metalness: 0.0 }),
+  grassTop:  std(0xa7cf8c, { roughness: 0.95, metalness: 0.0 }),
+  trunk:     std(0x7a5236, { roughness: 0.92, metalness: 0.0 }),
+
+  // vertexColors => one draw call for many random tints (canopy greens / flower colours)
+  leaf:      std(0xffffff, { roughness: 0.80, metalness: 0.0, vertexColors: true }),
+  flower:    std(0xffffff, { roughness: 0.55, metalness: 0.0, vertexColors: true }),
+
+  // spec §3 glass, literal values
+  glass:     new THREE.MeshPhysicalMaterial({
+               color: 0xdcecef, transmission: 0.9, roughness: 0.1, thickness: 0.05, ior: 1.5,
+               metalness: 0.0, transparent: true, opacity: 1.0,
+               clearcoat: 0.35, clearcoatRoughness: 0.15, side: THREE.FrontSide
+             }),
+
+  // --- parked sedan (§8) ---
+  carPaint:  std(0x3d7d9c, { roughness: 0.38, metalness: 0.30 }),
+  carGlass:  std(0x2a3a44, { roughness: 0.10, metalness: 0.55 }),   // tinted flush glazing
+  chrome:    std(0xd4dae0, { roughness: 0.18, metalness: 0.95 }),
+  rubber:    std(0x23252b, { roughness: 0.92, metalness: 0.05 }),
+  lampLens:  std(0xfff4d4, { roughness: 0.15, metalness: 0.10, emissive: 0xffe6a0, emissiveIntensity: 0.5 }),
+  tailLens:  std(0xd93a2b, { roughness: 0.22, metalness: 0.10, emissive: 0x8f1206, emissiveIntensity: 0.45 })
+};
+M.glass.userData.noCast = true;
+M.interior.userData.noCast = true;
+for (const k of Object.keys(M)) M[k].name = k;
+
+/* ==========================================================================
+   3. BUILD / BAKE SYSTEM  (spec §10 — one root Group, low draw calls)
+   Everything is authored as ordinary named THREE.Mesh objects (addressable),
+   then baked: geometries are transformed into diorama space and merged
+   per-material => ~1 draw call per material. InstancedMesh/Points are skipped.
+   ========================================================================== */
+const diorama = new THREE.Group();
+scene.add(diorama);
+
+const KEEP_ATTR = ['position', 'normal', 'uv'];
+
+function bake(root) {
+  root.updateMatrixWorld(true);
+  const toRoot = root.matrixWorld.clone().invert();
+  const buckets = new Map();
+  const victims = [];
+
+  root.traverse(o => {
+    if (!o.isMesh || o.isInstancedMesh) return;
+    let g = o.geometry.index ? o.geometry.toNonIndexed() : o.geometry.clone();
+    for (const name of Object.keys(g.attributes)) if (!KEEP_ATTR.includes(name)) g.deleteAttribute(name);
+    if (!g.attributes.uv) g.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(g.attributes.position.count * 2), 2));
+    g.applyMatrix4(toRoot.clone().multiply(o.matrixWorld));
+    if (o.material.vertexColors) {
+      const t = o.userData.tint || new THREE.Color(0xffffff);
+      const n = g.attributes.position.count, arr = new Float32Array(n * 3);
+      for (let i = 0; i < n; i++) { arr[i*3] = t.r; arr[i*3+1] = t.g; arr[i*3+2] = t.b; }
+      g.setAttribute('color', new THREE.BufferAttribute(arr, 3));
+    }
+    if (!buckets.has(o.material)) buckets.set(o.material, []);
+    buckets.get(o.material).push(g);
+    victims.push(o);
+  });
+
+  for (const o of victims) { o.parent.remove(o); o.geometry.dispose(); }
+  for (const [material, geos] of buckets) {
+    const merged = mergeGeometries(geos, false);
+    geos.forEach(g => g.dispose());
+    const mesh = new THREE.Mesh(merged, material);
+    mesh.name = 'baked:' + (material.name || material.uuid.slice(0, 6));
+    mesh.castShadow    = !material.userData.noCast;
+    mesh.receiveShadow = true;
+    root.add(mesh);
+  }
+  return buckets.size;
+}
+
+// --- authoring helpers -----------------------------------------------------
+function put(parent, geo, mat, x = 0, y = 0, z = 0, rx = 0, ry = 0, rz = 0) {
+  const m = new THREE.Mesh(geo, mat);
+  m.position.set(x, y, z); m.rotation.set(rx, ry, rz);
+  parent.add(m); return m;
+}
+const box = (w, h, d) => new THREE.BoxGeometry(w, h, d);
+
+/** An InstancedMesh whose material has vertexColors:true still needs a `color`
+ *  attribute — an unbound attribute reads (0,0,0) and multiplies the instance
+ *  colour to black. Stamp white so setColorAt() is what actually shows. */
+function instColors(geo) {
+  const n = geo.attributes.position.count;
+  geo.setAttribute('color', new THREE.BufferAttribute(new Float32Array(n * 3).fill(1), 3));
+  return geo;
+}
+
+/** Beam between two points in a plane at constant X (gable-end framing). */
+function beamZY(parent, mat, x, z1, y1, z2, y2, w, t) {
+  const dz = z2 - z1, dy = y2 - y1, len = Math.hypot(dz, dy);
+  const m = put(parent, box(w, t, len), mat, x, (y1 + y2) / 2, (z1 + z2) / 2);
+  m.rotation.x = Math.atan2(-dy, dz);
+  return m;
+}
+function rectShape(w, h) {
+  const s = new THREE.Shape();
+  s.moveTo(-w/2, -h/2); s.lineTo(w/2, -h/2); s.lineTo(w/2, h/2); s.lineTo(-w/2, h/2); s.closePath();
+  return s;
+}
+function rectHole(w, h, cx = 0, cy = 0) {
+  const p = new THREE.Path();
+  p.moveTo(cx - w/2, cy - h/2); p.lineTo(cx + w/2, cy - h/2);
+  p.lineTo(cx + w/2, cy + h/2); p.lineTo(cx - w/2, cy + h/2); p.closePath();
+  return p;
+}
+/** picture-frame profile: outer rect with an inner rectangular hole */
+function frameGeo(ow, oh, iw, ih, depth) {
+  const s = rectShape(ow, oh); s.holes.push(rectHole(iw, ih));
+  const g = new THREE.ExtrudeGeometry(s, { depth, bevelEnabled: false });
+  g.translate(0, 0, -depth / 2);
+  return g;
+}
+
+/** Half-width of a loftGeo() flank at (x, y): inverts the section analytically
+ *  so trim, seams, handles and mirrors can be laid ON the curved surface
+ *  instead of guessing a constant offset. `stations` must be sorted by x. */
+function loftZ(stations, x, y) {
+  let i = 0;
+  while (i < stations.length - 2 && stations[i + 1].x < x) i++;
+  const a = stations[i], b = stations[i + 1];
+  const t = THREE.MathUtils.clamp((x - a.x) / (b.x - a.x), 0, 1);
+  const L = k => a[k] + (b[k] - a[k]) * t;
+  const y0 = L('y0'), y1 = L('y1'), w = L('w'), top = L('top'), n = L('n');
+  const yc = (y0 + y1) / 2, h = (y1 - y0) / 2;
+  const s = THREE.MathUtils.clamp((y - yc) / h, -1, 1);            // == y_local / h
+  const sin = Math.abs(s) ** (n / 2);                              // invert y = h*|sin|^(2/n)
+  const c = Math.sqrt(Math.max(0, 1 - sin * sin));
+  return w * c ** (2 / n) * (s > 0 ? 1 + (top - 1) * s : 1);
+}
+
+/** Flat panel (glazing / sheet) from a 2-D outline placed on an arbitrary frame:
+ *  `poly` is [[u, v], ...] in the panel's own plane, eX/eY are the world
+ *  directions of u/v (unit, perpendicular), and the panel is pushed `off` along
+ *  its outward normal eX x eY so it sits flush-proud of the shell. */
+function paneGeo(poly, thick, origin, eX, eY, off = 0) {
+  const s = new THREE.Shape();
+  poly.forEach(([u, v], i) => i ? s.lineTo(u, v) : s.moveTo(u, v));
+  s.closePath();
+  const g = new THREE.ExtrudeGeometry(s, { depth: thick, bevelEnabled: false });
+  g.translate(0, 0, -thick / 2);
+  const eZ = new THREE.Vector3().crossVectors(eX, eY).normalize();
+  g.applyMatrix4(new THREE.Matrix4().makeBasis(eX, eY, eZ)
+    .setPosition(origin.clone().addScaledVector(eZ, off)));
+  return g;
+}
+
+/** Lofted closed shell — the car body is built with this, so it has real
+ *  double curvature (tapered nose/tail, crowned hood, tumblehome greenhouse)
+ *  instead of being a stack of boxes.
+ *  Stations run along +X; each is a superellipse section in the Y-Z plane:
+ *    n   = corner squareness (4 = round, 8 = nearly rectangular)
+ *    top = half-width multiplier at the section's top edge (roof tuck-in)
+ *  Consecutive sections are stitched into quads, both ends capped => a closed,
+ *  shadow-casting solid. Winding is CCW seen from outside (FrontSide safe). */
+function loftGeo(stations, N = 16) {
+  const rings = stations.map(st => {
+    const yc = (st.y0 + st.y1) / 2, h = (st.y1 - st.y0) / 2, e = 2 / (st.n ?? 6);
+    const pts = [];
+    for (let i = 0; i < N; i++) {
+      const th = (i + 0.5) * Math.PI * 2 / N, c = Math.cos(th), s = Math.sin(th);
+      const y = h * Math.sign(s) * Math.abs(s) ** e;
+      const z = st.w * Math.sign(c) * Math.abs(c) ** e;
+      const tuck = y > 0 ? 1 + ((st.top ?? 1) - 1) * (y / h) : 1;
+      pts.push(new THREE.Vector3(st.x, yc + y, z * tuck));
+    }
+    return pts;
+  });
+  const v = [];
+  const tri = (a, b, c) => v.push(a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z);
+  for (let r = 0; r < rings.length - 1; r++) {
+    const A = rings[r], B = rings[r + 1];
+    for (let i = 0; i < N; i++) { const j = (i + 1) % N; tri(A[i], B[i], B[j]); tri(A[i], B[j], A[j]); }
+  }
+  for (const [ring, front] of [[rings[0], false], [rings[rings.length - 1], true]]) {
+    const c = ring.reduce((a, p) => a.add(p), new THREE.Vector3()).multiplyScalar(1 / N);
+    for (let i = 0; i < N; i++) {
+      const j = (i + 1) % N;
+      if (front) tri(c, ring[j], ring[i]); else tri(c, ring[i], ring[j]);
+    }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(v, 3));
+  g.computeVertexNormals();
+  return g;
+}
+
+/** Profile swept along a smooth path — bumpers / rub strips that follow the
+ *  body contour. With extrudePath the shape's local x is VERTICAL and its
+ *  local y is horizontal-perpendicular, hence the argument names. */
+function sweep(vert, horiz, pts, steps = 14) {
+  return new THREE.ExtrudeGeometry(rectShape(vert, horiz), {
+    extrudePath: new THREE.CatmullRomCurve3(pts.map(p => new THREE.Vector3(...p))),
+    steps, bevelEnabled: false
+  });
+}
+
+const house = new THREE.Group();  diorama.add(house);
+const land  = new THREE.Group();  diorama.add(land);
+const dummy = new THREE.Object3D();
+const instanced = [];             // for the draw-call report
+
+/* ==========================================================================
+   SECTION 1 — ROOF
+   1a. ExtrudeGeometry from a gabled cross-section Shape, bevelled (spec values)
+   ========================================================================== */
+// Chevron (Λ-band) cross-section: outer rake, then inner rake offset down by ROOF_T.
+// Gives a real roof SHELL with eave thickness + an open gable, not a solid prism.
+const roofShape = new THREE.Shape();
+roofShape.moveTo(-ROOF_HALF, 0);
+roofShape.lineTo(0,  ROOF_RISE);
+roofShape.lineTo( ROOF_HALF, 0);
+roofShape.lineTo( ROOF_HALF, -ROOF_T);
+roofShape.lineTo(0,  ROOF_RISE - ROOF_T);
+roofShape.lineTo(-ROOF_HALF, -ROOF_T);
+roofShape.closePath();
+
+const roofGeo = new THREE.ExtrudeGeometry(roofShape, {
+  depth: ROOF_LEN,
+  bevelEnabled: true, bevelThickness: 0.02, bevelSize: 0.02, bevelSegments: 2   // spec §1, literal
+});
+// rotation.y = PI/2 maps local(x,y,z) -> world(z, y, -x): profile spans Z, extrusion runs along X.
+put(house, roofGeo, M.terracotta, -ROOF_LEN / 2, ROOF_Y, 0, 0, Math.PI / 2, 0).name = 'roofSlab';
+
+/* 1b. Terracotta shingle courses — InstancedMesh, staggered, per-instance jitter */
+const TILE_W = 0.30, TILE_L = 0.26, TILE_H = 0.06;
+const ROW_P  = 0.20;                                   // course pitch along the rafter
+const ROWS   = Math.floor(ROOF_SLOPE_L / ROW_P);       // 13 courses per slope
+const COL_A  = 17, COL_B = 16;                         // even / odd course counts (running bond)
+const COL_P  = (ROOF_LEN - TILE_W) / (COL_A - 1);      // 0.26875 -> 0.031 side overlap
+const LIP    = 0.10;                                   // tiles sit slightly flatter than the rafter
+const TILE_N = 2 * (Math.ceil(ROWS / 2) * COL_A + Math.floor(ROWS / 2) * COL_B);
+
+const tiles = new THREE.InstancedMesh(box(TILE_W, TILE_H, TILE_L), M.terracotta, TILE_N);
+tiles.name = 'roofTiles';
+{
+  const cosA = Math.cos(ROOF_A), sinA = Math.sin(ROOF_A);
+  const tint = new THREE.Color();
+  let i = 0;
+  for (const sigma of [1, -1]) {
+    for (let r = 0; r < ROWS; r++) {
+      const odd  = r % 2 === 1;
+      const cols = odd ? COL_B : COL_A;
+      const x0   = -ROOF_LEN / 2 + TILE_W / 2 + (odd ? COL_P / 2 : 0);
+      const d    = ROW_P / 2 + r * ROW_P + (Math.random() - 0.5) * 0.012;
+      const zz   = d * cosA;
+      const off  = TILE_H / 2 + 0.012;                       // lift off the slab along the normal
+      const y    = roofOuterY(zz) + off * cosA;
+      const z    = sigma * (zz + off * sinA);
+      for (let c = 0; c < cols; c++) {
+        dummy.position.set(x0 + c * COL_P + (Math.random() - 0.5) * 0.012, y, z);
+        dummy.rotation.set(sigma * (ROOF_A - LIP), THREE.MathUtils.randFloatSpread(0.05), 0); // spec jitter 0.05
+        dummy.scale.set(1 + Math.random() * 0.05, 1 + Math.random() * 0.05, 1 + Math.random() * 0.05);
+        dummy.updateMatrix();
+        tiles.setMatrixAt(i, dummy.matrix);
+        tint.setHSL(0.035 + Math.random() * 0.02, 0.46 + Math.random() * 0.10, 0.40 + Math.random() * 0.10);
+        tiles.setColorAt(i, tint);
+        i++;
+      }
+    }
+  }
+  tiles.count = i;
+}
+tiles.castShadow = tiles.receiveShadow = true;
+house.add(tiles); instanced.push(tiles);
+
+/* 1c. Ridge cap — thin half-cylinder, openEnded, along the peak */
+const RIDGE_R = 0.16;
+const ridgeGeo = new THREE.CylinderGeometry(RIDGE_R, RIDGE_R, ROOF_LEN + 0.06, 10, 1,
+                                            true, 0, Math.PI);   // openEnded: true (spec §1)
+// rotation.z = +PI/2 maps +Y->-X (axis along X) and +X->+Y (open side faces DOWN-free / dome up)
+put(house, ridgeGeo, M.terracotta, 0, roofOuterY(0) - 0.075, 0, 0, 0, Math.PI / 2).name = 'ridgeCap';
+// dark seam under the ridge (spec §8 AO layering)
+put(house, box(ROOF_LEN - 0.1, 0.05, 0.30), M.wallAO, 0, roofOuterY(0) - 0.14, 0);
+
+/* ==========================================================================
+   SECTION 2 — WALLS
+   2a. Real thickness + reveals: every wall is an ExtrudeGeometry from an
+       elevation Shape with rectangular holes, extruded by WALL_T (0.15).
+   ========================================================================== */
+const EX_WALL = { depth: WALL_T, bevelEnabled: false };
+
+// ---- front (+Z): 2 window holes + 1 door hole -----------------------------
+const frontShape = rectShape(HX * 2 - WALL_T * 2, WALL_H);          // spans x [-1.65,1.65]
+{
+  const cy = WALL_H / 2;
+  frontShape.holes.push(rectHole(WIN_W, WIN_H, -1.14, WIN_Y - cy));
+  frontShape.holes.push(rectHole(WIN_W, WIN_H,  1.14, WIN_Y - cy));
+  frontShape.holes.push(rectHole(DOOR_W, DOOR_Y1 - DOOR_Y0, 0, (DOOR_Y0 + DOOR_Y1) / 2 - cy));
+}
+const frontWall = put(house, new THREE.ExtrudeGeometry(frontShape, EX_WALL), M.wall, 0, WALL_H / 2, HZ - WALL_T);
+frontWall.name = 'wallFront';
+
+// ---- back (-Z): 1 window hole --------------------------------------------
+const backShape = rectShape(HX * 2 - WALL_T * 2, WALL_H);
+backShape.holes.push(rectHole(WIN_W, WIN_H, 0, WIN_Y - WALL_H / 2));
+put(house, new THREE.ExtrudeGeometry(backShape, EX_WALL), M.wall, 0, WALL_H / 2, -(HZ - WALL_T), 0, Math.PI, 0)
+  .name = 'wallBack';
+
+// ---- gable ends (±X): rectangle + apex triangle in ONE shape --------------
+function gableEndShape(withWindow) {
+  const s = new THREE.Shape();
+  const cy = WALL_H / 2;                                   // shape is centred vertically on the wall body
+  s.moveTo(-HZ, -cy);
+  s.lineTo( HZ, -cy);
+  s.lineTo( HZ,  cy);
+  s.lineTo( 0,   GABLE_APEX - cy);
+  s.lineTo(-HZ,  cy);
+  s.closePath();
+  if (withWindow) s.holes.push(rectHole(WIN_W, WIN_H, 0, WIN_Y - cy));
+  return s;
+}
+put(house, new THREE.ExtrudeGeometry(gableEndShape(true),  EX_WALL), M.wall,  HX - WALL_T, WALL_H/2, 0, 0,  Math.PI/2, 0).name = 'wallRight';
+put(house, new THREE.ExtrudeGeometry(gableEndShape(false), EX_WALL), M.wall, -(HX - WALL_T), WALL_H/2, 0, 0, -Math.PI/2, 0).name = 'wallLeft';
+
+// ---- dark interior shell so transmissive glass reads as a room, not a hole
+put(house, box(HX*2 - WALL_T*2 - 0.01, WALL_H - 0.01, HZ*2 - WALL_T*2 - 0.01), M.interior, 0, WALL_H/2, 0)
+  .name = 'interiorShell';
+
+/* 2b. Exposed timber framing — Tudor half-timber, LEFT gable end (-X).
+      Style choice: Tudor half-timber, applied consistently (also drives the
+      wall-head plates, barge boards, window casings and door frame). */
+const TB_X = -(HX + 0.07), TBW = 0.14;                     // beam face x, beam thickness in X
+const tf = new THREE.Group(); tf.name = 'timberFraming'; house.add(tf);
+// horizontal rails
+put(tf, box(TBW, 0.16, HZ * 2 - 0.12), M.timber, TB_X, FOUND_H + 0.08, 0);            // base rail
+put(tf, box(TBW, 0.16, HZ * 2 - 0.12), M.timber, TB_X, 1.28, 0);                      // mid rail
+put(tf, box(TBW, 0.18, HZ * 2),        M.timber, TB_X, WALL_H - 0.09, 0);             // wall-head plate
+// corner posts
+put(tf, box(TBW, WALL_H - FOUND_H, 0.18), M.timber, TB_X, (WALL_H + FOUND_H) / 2, -1.41);
+put(tf, box(TBW, WALL_H - FOUND_H, 0.18), M.timber, TB_X, (WALL_H + FOUND_H) / 2,  1.41);
+// studs
+for (const z of [-0.70, 0.0, 0.70]) put(tf, box(TBW, WALL_H - FOUND_H - 0.34, 0.13), M.timber, TB_X, 1.44, z);
+// diagonal braces, lower outer panels
+beamZY(tf, M.timber, TB_X, -1.36, FOUND_H + 0.16, -0.70, 1.20, TBW, 0.13);
+beamZY(tf, M.timber, TB_X,  1.36, FOUND_H + 0.16,  0.70, 1.20, TBW, 0.13);
+// gable triangle: king post, two struts, collar
+put(tf, box(TBW, GABLE_APEX - WALL_H + 0.10, 0.15), M.timber, TB_X, (WALL_H + GABLE_APEX) / 2, 0);
+beamZY(tf, M.timber, TB_X, -0.88, WALL_H, -0.10, 3.28, TBW, 0.13);
+beamZY(tf, M.timber, TB_X,  0.88, WALL_H,  0.10, 3.28, TBW, 0.13);
+put(tf, box(TBW, 0.13, 0.90), M.timber, TB_X, 2.92, 0);
+
+// wall-head plates on the other three walls (keeps the timber language consistent)
+put(house, box(HX * 2, 0.18, 0.18), M.timber, 0, WALL_H - 0.09,  HZ - 0.05);
+put(house, box(HX * 2, 0.18, 0.18), M.timber, 0, WALL_H - 0.09, -(HZ - 0.05));
+put(house, box(0.18, 0.18, HZ * 2), M.timber,  HX - 0.05, WALL_H - 0.09, 0);
+
+// barge boards along both rakes of both gable ends (under the roof verge)
+for (const sx of [-1, 1]) for (const sz of [-1, 1]) {
+  const bx = sx * (HX + 0.15);
+  const m = put(house, box(0.14, 0.18, ROOF_SLOPE_L), M.timber, bx, (roofInnerY(0) + roofInnerY(ROOF_HALF)) / 2 - 0.09, sz * ROOF_HALF / 2);
+  m.rotation.x = sz * ROOF_A;
+}
+
+/* 2c. Stone foundation course — slightly wider, darker strip at the wall base */
+// foundation drops 0.06 below grade: its -Y face was coplanar with the ground cap at y=0
+// (rendered into the shadow map because shadowSide defaults to BackSide -> perimeter acne).
+put(house, box(HX*2 + 0.30, FOUND_H + 0.06, HZ*2 + 0.30), M.stoneDk, 0, FOUND_H / 2 - 0.03, 0).name = 'foundation';
+// cap top now lands 0.015 ABOVE FOUND_H; previously both tops were exactly y=0.300 -> z-fight.
+put(house, box(HX*2 + 0.38, 0.07,           HZ*2 + 0.38), M.stone,   0, FOUND_H - 0.020, 0).name = 'foundationCap';
+
+/* 2d. §8 AO gaskets at the wall/roof and wall/foundation seams */
+for (const sz of [1, -1]) {
+  put(house, box(HX*2 - 0.10, 0.16, 0.04), M.wallAO, 0, WALL_H - 0.26, sz * (HZ + 0.01));  // under eave
+  put(house, box(HX*2 - 0.10, 0.05, 0.05), M.wallAO, 0, FOUND_H + 0.035, sz * (HZ + 0.02)); // plinth line
+}
+for (const sx of [1, -1]) {
+  put(house, box(0.04, 0.16, HZ*2 - 0.10), M.wallAO, sx * (HX + 0.01), WALL_H - 0.26, 0);
+  put(house, box(0.05, 0.05, HZ*2 - 0.10), M.wallAO, sx * (HX + 0.02), FOUND_H + 0.035, 0);
+}
+
+/* ==========================================================================
+   SECTION 3 — WINDOW ASSEMBLY
+   frame + 2x2 mullion grid + transmission glass + shutter pair + flower box
+   Group origin sits ON the wall's outer face, +Z pointing outward.
+   ========================================================================== */
+const FLOWER_TINTS = [0xff6b6b, 0xffd166, 0xf78fd0, 0xfff2cc, 0xff9f43, 0xc77dff].map(h => new THREE.Color(h));
+const LEAF_TINTS   = [0x7fb56c, 0x69a058, 0x8cc27a, 0x5d9250].map(h => new THREE.Color(h));
+
+const winFrameGeo   = frameGeo(WIN_W, WIN_H, WIN_W - 0.16, WIN_H - 0.16, 0.09);
+const winCasingGeo  = frameGeo(WIN_W + 0.18, WIN_H + 0.18, WIN_W - 0.02, WIN_H - 0.02, 0.05);
+const winGlassGeo   = box(WIN_W - 0.14, WIN_H - 0.14, 0.03);
+const winSillGeo    = box(WIN_W + 0.26, 0.06, 0.17);
+const shutterGeo    = box(0.17, WIN_H + 0.04, 0.045);
+const slatGeo       = box(0.13, 0.055, 0.012);
+const strapGeo      = box(0.15, 0.035, 0.012);
+const flowerGeo     = new THREE.SphereGeometry(0.056, 5, 4);
+const sproutGeo     = new THREE.ConeGeometry(0.03, 0.10, 4);
+
+// trapezoidal flower box: cross-section extruded along the window width (spec §3)
+const trapGeo = (() => {
+  const s = new THREE.Shape();
+  s.moveTo(-0.085, 0); s.lineTo(0.085, 0); s.lineTo(0.12, 0.17); s.lineTo(-0.12, 0.17); s.closePath();
+  const g = new THREE.ExtrudeGeometry(s, { depth: WIN_W + 0.10, bevelEnabled: false });
+  g.rotateY(Math.PI / 2);                    // extrusion now runs along X, taper is in Z
+  g.translate(-(WIN_W + 0.10) / 2, 0, 0);    // recentre: rotateY put x in [0, D], so shift by -D/2
+  return g;
+})();
+
+function makeWindow(name) {
+  const g = new THREE.Group(); g.name = name;
+
+  put(g, winCasingGeo, M.timber, 0, 0, -0.005);          // timber casing on the wall face
+  put(g, winFrameGeo,  M.trim,   0, 0, -0.055);          // recessed frame inside the reveal
+  put(g, winGlassGeo,  M.glass,  0, 0, -0.075);          // spec §3 physical glass
+
+  // 2x2 mullion grid
+  put(g, box(0.05, WIN_H - 0.14, 0.05), M.trim, 0, 0, -0.05);
+  put(g, box(WIN_W - 0.14, 0.05, 0.05), M.trim, 0, 0, -0.05);
+
+  put(g, winSillGeo, M.stone, 0, -(WIN_H / 2 + 0.045), 0.05);  // sill top 0.015 below the reveal floor
+
+  // shutter pair — hinged at the outer jamb, swung open ~13 degrees
+  for (const s of [-1, 1]) {
+    const hinge = new THREE.Group();
+    hinge.position.set(s * (WIN_W / 2 + 0.10), 0, 0.035);
+    hinge.rotation.y = -s * 0.23;
+    g.add(hinge);
+    put(hinge, shutterGeo, M.woodMid, s * 0.085, 0, 0);
+    for (const y of [WIN_H * 0.28, 0, -WIN_H * 0.28]) put(hinge, slatGeo, M.timber, s * 0.085, y, 0.03);
+    for (const y of [WIN_H * 0.34, -WIN_H * 0.34]) put(hinge, strapGeo, M.metal, s * 0.02, y, 0.03);
+  }
+
+  // flower box + 4 low-poly flowers in randomised bright colours
+  const fbY = -(WIN_H / 2 + 0.155);
+  put(g, trapGeo, M.woodLt, 0, fbY, 0.12);
+  put(g, box(WIN_W - 0.02, 0.03, 0.17), M.soil, 0, fbY + 0.165, 0.12);   // soil rides 0.01 proud of the trough rim
+  for (let i = 0; i < 4; i++) {
+    const fx = -0.24 + i * 0.16 + THREE.MathUtils.randFloatSpread(0.03);
+    const f = put(g, flowerGeo, M.flower, fx, fbY + 0.215 + Math.random() * 0.045, 0.12 + THREE.MathUtils.randFloatSpread(0.05));
+    f.userData.tint = FLOWER_TINTS[(Math.random() * FLOWER_TINTS.length) | 0];
+    f.scale.setScalar(0.85 + Math.random() * 0.4);
+    const sp = put(g, sproutGeo, M.leaf, fx + THREE.MathUtils.randFloatSpread(0.08), fbY + 0.20, 0.12 + THREE.MathUtils.randFloatSpread(0.06));
+    sp.rotation.z = THREE.MathUtils.randFloatSpread(0.7);
+    sp.userData.tint = LEAF_TINTS[(Math.random() * LEAF_TINTS.length) | 0];
+  }
+  return g;
+}
+
+const winFL = makeWindow('winFrontL'); winFL.position.set(-1.14, WIN_Y,  HZ); house.add(winFL);
+const winFR = makeWindow('winFrontR'); winFR.position.set( 1.14, WIN_Y,  HZ); house.add(winFR);
+const winSd = makeWindow('winSide');   winSd.position.set( HX,   WIN_Y,  0);  winSd.rotation.y =  Math.PI/2; house.add(winSd);
+const winBk = makeWindow('winBack');   winBk.position.set( 0,    WIN_Y, -HZ); winBk.rotation.y =  Math.PI;   house.add(winBk);
+
+/* ==========================================================================
+   SECTION 4 — DOOR ASSEMBLY
+   plank leaf + strap hinges + ring handle + stone threshold/steps
+   ========================================================================== */
+const door = new THREE.Group(); door.name = 'door'; house.add(door);
+const DZ = HZ;                                     // wall outer face
+const DH = DOOR_Y1 - DOOR_Y0, DCY = (DOOR_Y0 + DOOR_Y1) / 2;
+
+// timber casing: two jambs + lintel (no bottom piece)
+put(door, box(0.10, DH + 0.14, 0.07), M.timber, -(DOOR_W/2 + 0.05), DCY, DZ + 0.03);
+put(door, box(0.10, DH + 0.14, 0.07), M.timber,  (DOOR_W/2 + 0.05), DCY, DZ + 0.03);
+put(door, box(DOOR_W + 0.20, 0.12, 0.08), M.timber, 0, DOOR_Y1 + 0.06, DZ + 0.035);
+put(door, box(DOOR_W, 0.06, 0.05), M.wallAO, 0, DOOR_Y1 - 0.03, DZ - 0.02);        // §8 lintel AO
+
+// 5 vertical plank strips instead of one flat panel  (spec §4)
+const PLANKS = 5, PW = (DOOR_W - 0.02) / PLANKS;
+for (let i = 0; i < PLANKS; i++) {
+  put(door, box(PW - 0.012, DH - 0.03, 0.06), M.woodMid,
+      -(DOOR_W - 0.02) / 2 + PW / 2 + i * PW, DCY, DZ - 0.075);
+}
+put(door, box(DOOR_W, DH, 0.02), M.interior, 0, DCY, DZ - 0.135);                  // dark behind leaf
+
+// 3 horizontal strap hinges (thin dark metal boxes)
+const LEDGE_Y = [DOOR_Y0 + 0.26, DCY, DOOR_Y1 - 0.26];
+for (const y of LEDGE_Y) {
+  put(door, box(DOOR_W - 0.10, 0.085, 0.022), M.woodMid, 0, y, DZ - 0.036);        // ledge
+  put(door, box(0.46, 0.055, 0.018), M.metal, -0.22, y, DZ - 0.02);                // strap
+  put(door, box(0.075, 0.10, 0.026), M.metal, -(DOOR_W/2 - 0.05), y, DZ - 0.02);   // pintle
+}
+
+// metal ring handle (TorusGeometry) + boss
+put(door, new THREE.TorusGeometry(0.058, 0.014, 6, 14), M.metal, 0.30, DCY - 0.10, DZ - 0.02);
+put(door, new THREE.CylinderGeometry(0.024, 0.024, 0.034, 8), M.metal, 0.30, DCY - 0.038, DZ - 0.02, Math.PI/2, 0, 0);
+
+// stone threshold + two steps
+put(door, box(DOOR_W + 0.10, 0.05, 0.22), M.stone, 0, FOUND_H + 0.02, DZ - 0.08);
+// steps also sink 0.06 below grade (same coplanar-with-ground-cap defect as the foundation)
+put(land, box(1.16, 0.32, 0.32), M.stone,   0, 0.100, 1.81);
+put(land, box(1.42, 0.19, 0.44), M.stoneDk, 0, 0.035, 2.19);
+
+/* ==========================================================================
+   SECTION 5 — CHIMNEY
+   brick coursing via InstancedMesh (alternating running bond, offset jitter)
+   + cap + terracotta pot + sloped flashing plate + CanvasTexture smoke
+   ========================================================================== */
+const CH_Y0 = 2.10, CH_Y1 = 4.30, COURSE = 0.135;
+const NC = Math.floor((CH_Y1 - CH_Y0) / COURSE);          // 16 courses
+
+// dark mortar core (stops daylight between bricks)
+put(house, box(CH_S - 0.10, CH_Y1 - CH_Y0 + 0.10, CH_S - 0.10), M.stoneDk, CH_X, (CH_Y0 + CH_Y1) / 2, CH_Z);
+
+const BRICK_H = 0.115, BRICK_T = 0.10;
+const evenRun = [{ u: -0.15, l: 0.28 }, { u: 0.15, l: 0.28 }];
+const oddRun  = [{ u: 0, l: 0.28 }, { u: -0.235, l: 0.13 }, { u: 0.235, l: 0.13 }];
+const bricks = new THREE.InstancedMesh(box(1, 1, 1), M.stone, NC * 4 * 3);
+bricks.name = 'chimneyBricks';
+{
+  const tint = new THREE.Color(); let i = 0;
+  for (let c = 0; c < NC; c++) {
+    const y   = CH_Y0 + COURSE / 2 + c * COURSE;
+    const run = (c % 2) ? oddRun : evenRun;
+    const jx  = THREE.MathUtils.randFloatSpread(0.02), jz = THREE.MathUtils.randFloatSpread(0.02);
+    for (let side = 0; side < 4; side++) {
+      const ang = side * Math.PI / 2;                       // 0:+Z 1:+X 2:-Z 3:-X
+      const nx = Math.sin(ang), nz = Math.cos(ang);
+      for (const b of run) {
+        const ux = Math.cos(ang), uz = -Math.sin(ang);       // along-face unit vector
+        dummy.position.set(
+          CH_X + nx * (CH_S / 2 - BRICK_T / 2) + ux * b.u + jx,
+          y,
+          CH_Z + nz * (CH_S / 2 - BRICK_T / 2) + uz * b.u + jz
+        );
+        dummy.rotation.set(0, ang + THREE.MathUtils.randFloatSpread(0.05), 0);
+        dummy.scale.set(b.l, BRICK_H, BRICK_T);
+        dummy.updateMatrix();
+        bricks.setMatrixAt(i, dummy.matrix);
+        tint.setHSL(0.055 + Math.random() * 0.03, 0.16 + Math.random() * 0.12, 0.52 + Math.random() * 0.14);
+        bricks.setColorAt(i, tint);
+        i++;
+      }
+    }
+  }
+  bricks.count = i;
+}
+bricks.castShadow = bricks.receiveShadow = true;
+house.add(bricks); instanced.push(bricks);
+
+// cap slabs + pot
+put(house, box(CH_S + 0.16, 0.09, CH_S + 0.16), M.stone,   CH_X, CH_Y1 + 0.045, CH_Z);
+put(house, box(CH_S + 0.06, 0.05, CH_S + 0.06), M.stoneDk, CH_X, CH_Y1 + 0.115, CH_Z);
+put(house, new THREE.CylinderGeometry(0.125, 0.15, 0.30, 10), M.potClay, CH_X, CH_Y1 + 0.29, CH_Z);
+put(house, new THREE.CylinderGeometry(0.085, 0.085, 0.05, 10), M.interior, CH_X, CH_Y1 + 0.44, CH_Z);
+
+// sloped lead flashing plate with a hole for the shaft
+{
+  const s = rectShape(CH_S + 0.30, 1.12);
+  s.holes.push(rectHole(CH_S + 0.04, 0.84));
+  const g = new THREE.ExtrudeGeometry(s, { depth: 0.09, bevelEnabled: false });
+  g.translate(0, 0, -0.045);
+  const surfY = roofOuterY(CH_Z) + 0.075;
+  const m = put(house, g, M.metal, CH_X, surfY + 0.045 * Math.cos(ROOF_A), CH_Z + 0.045 * Math.sin(ROOF_A));
+  m.rotation.x = ROOF_A - Math.PI / 2;                      // lay the plate on the +Z slope
+  m.name = 'chimneyFlashing';
+}
+
+/* --- smoke: low-count Points, soft radial-gradient CanvasTexture ---------- */
+const smokeTex = (() => {
+  const c = document.createElement('canvas'); c.width = c.height = 64;
+  const x = c.getContext('2d');
+  const grd = x.createRadialGradient(32, 32, 0, 32, 32, 32);
+  grd.addColorStop(0.00, 'rgba(255,255,255,1)');
+  grd.addColorStop(0.45, 'rgba(255,255,255,0.45)');
+  grd.addColorStop(1.00, 'rgba(255,255,255,0)');
+  x.fillStyle = grd; x.fillRect(0, 0, 64, 64);
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+})();
+
+const SMOKE_N = 26, SMOKE_LIFE = 4.2;
+const smokeGeo = new THREE.BufferGeometry();
+const sPos = new Float32Array(SMOKE_N * 3), sSize = new Float32Array(SMOKE_N),
+      sAlpha = new Float32Array(SMOKE_N), sSeed = new Float32Array(SMOKE_N), sAge = new Float32Array(SMOKE_N);
+for (let i = 0; i < SMOKE_N; i++) { sSeed[i] = Math.random() * 6.283; sAge[i] = (i / SMOKE_N) * SMOKE_LIFE; }
+smokeGeo.setAttribute('position', new THREE.BufferAttribute(sPos, 3));
+smokeGeo.setAttribute('aSize',    new THREE.BufferAttribute(sSize, 1));
+smokeGeo.setAttribute('aAlpha',   new THREE.BufferAttribute(sAlpha, 1));
+
+const smokeMat = new THREE.ShaderMaterial({
+  uniforms: { uMap: { value: smokeTex }, uColor: { value: new THREE.Color(0xcfc6bb) }, uPx: { value: 90 } },
+  vertexShader: `
+    attribute float aSize; attribute float aAlpha; uniform float uPx; varying float vA;
+    void main(){ vec4 mv = modelViewMatrix * vec4(position,1.0);
+      gl_Position = projectionMatrix * mv; gl_PointSize = aSize * uPx; vA = aAlpha; }`,
+  fragmentShader: `
+    uniform sampler2D uMap; uniform vec3 uColor; varying float vA;
+    void main(){ float a = texture2D(uMap, gl_PointCoord).a * vA;
+      if (a < 0.01) discard; gl_FragColor = vec4(uColor, a); }`,
+  transparent: true, depthWrite: false, blending: THREE.NormalBlending
+});
+const smoke = new THREE.Points(smokeGeo, smokeMat);
+smoke.name = 'smoke'; smoke.frustumCulled = false;
+const SMOKE_ORIGIN = new THREE.Vector3(CH_X, CH_Y1 + 0.46, CH_Z);
+
+function updateSmoke(dt) {
+  for (let i = 0; i < SMOKE_N; i++) {
+    sAge[i] += dt;
+    if (sAge[i] > SMOKE_LIFE) sAge[i] -= SMOKE_LIFE;
+    const t = sAge[i] / SMOKE_LIFE;
+    const wob = Math.sin(sSeed[i] + t * 5.0);
+    sPos[i*3]     = SMOKE_ORIGIN.x + wob * 0.16 * t + t * 0.30;
+    sPos[i*3 + 1] = SMOKE_ORIGIN.y + t * 1.75;
+    sPos[i*3 + 2] = SMOKE_ORIGIN.z + Math.cos(sSeed[i] + t * 4.2) * 0.14 * t + t * 0.16;
+    sSize[i]  = 0.09 + t * 0.30;
+    sAlpha[i] = Math.sin(Math.min(t / 0.18, 1) * Math.PI / 2) * (1 - t) * 0.55;
+  }
+  smokeGeo.attributes.position.needsUpdate = true;
+  smokeGeo.attributes.aSize.needsUpdate = true;
+  smokeGeo.attributes.aAlpha.needsUpdate = true;
+}
+
+/* ==========================================================================
+   SECTION 6 — GROUND / BASE
+   hex platform with a bevelled top edge + instanced cobble path + scatter
+   ========================================================================== */
+put(land, new THREE.CylinderGeometry(GROUND_R, GROUND_R - 0.10, 0.10, 6), M.grassTop, 0, -0.05, 0, 0, GROUND_ROT, 0)
+  .name = 'groundBevel';                                            // chamfered top edge
+put(land, new THREE.CylinderGeometry(GROUND_R + 0.14, GROUND_R + 0.14, 0.20, 6), M.grassTop, 0, -0.20, 0, 0, GROUND_ROT, 0);
+put(land, new THREE.CylinderGeometry(GROUND_R + 0.14, GROUND_R - 0.45, 1.05, 6), M.dirt, 0, -0.825, 0, 0, GROUND_ROT, 0);
+put(land, new THREE.CylinderGeometry(GROUND_R - 0.45, GROUND_R - 1.35, 0.55, 6), M.stoneDk, 0, -1.60, 0, 0, GROUND_ROT, 0);
+
+/** world position of hex vertex i (matches the mesh's GROUND_ROT) */
+function hexVert(i, r = GROUND_R) {
+  const th = i * Math.PI / 3, x = r * Math.sin(th), z = r * Math.cos(th);
+  const c = Math.cos(GROUND_ROT), s = Math.sin(GROUND_ROT);
+  return new THREE.Vector3(x * c + z * s, 0, -x * s + z * c);
+}
+
+/* 6b. cobblestone path — 20 instanced flattened dodecahedra on a curved spline */
+const pathCurve = new THREE.CatmullRomCurve3([
+  new THREE.Vector3( 1.30, 0, 4.80),
+  new THREE.Vector3( 0.85, 0, 4.05),
+  new THREE.Vector3(-0.40, 0, 3.45),
+  new THREE.Vector3(-0.35, 0, 2.85),
+  new THREE.Vector3( 0.00, 0, 2.48)
+]);
+const COBBLE_STEPS = 10, COBBLE_N = COBBLE_STEPS * 2;                // 20 stones (spec 15-20)
+const cobbles = new THREE.InstancedMesh(new THREE.DodecahedronGeometry(0.30, 0), M.stone, COBBLE_N);
+cobbles.name = 'cobblePath';
+{
+  const tint = new THREE.Color(), tan = new THREE.Vector3(); let i = 0;
+  for (let s = 0; s < COBBLE_STEPS; s++) {
+    const t = s / (COBBLE_STEPS - 1);
+    const p = pathCurve.getPointAt(t);
+    pathCurve.getTangentAt(t, tan);
+    const nx = -tan.z, nz = tan.x;                                   // in-plane normal
+    for (const side of [-1, 1]) {
+      const off = side * (0.27 + THREE.MathUtils.randFloatSpread(0.06)) + (s % 2 ? 0.05 : -0.05);
+      dummy.position.set(p.x + nx * off, 0.035 + THREE.MathUtils.randFloatSpread(0.02), p.z + nz * off);
+      dummy.rotation.set(THREE.MathUtils.randFloatSpread(0.35), Math.random() * 6.283, THREE.MathUtils.randFloatSpread(0.35));
+      dummy.scale.set(0.80 + Math.random() * 0.45, 0.20 + Math.random() * 0.10, 0.80 + Math.random() * 0.45);
+      dummy.updateMatrix();
+      cobbles.setMatrixAt(i, dummy.matrix);
+      tint.setHSL(0.09, 0.06 + Math.random() * 0.06, 0.52 + Math.random() * 0.18);
+      cobbles.setColorAt(i, tint);
+      i++;
+    }
+  }
+  cobbles.count = i;
+}
+cobbles.castShadow = cobbles.receiveShadow = true;
+land.add(cobbles); instanced.push(cobbles);
+
+/* 6c. grass tufts (thin cone clusters) — instanced */
+const TUFT_SPOTS = [[1.55, 4.25], [-1.15, 3.85], [0.80, 2.95], [-1.05, 2.35], [2.05, 1.20]];
+const tufts = new THREE.InstancedMesh(instColors(new THREE.ConeGeometry(0.05, 0.34, 4)), M.leaf, TUFT_SPOTS.length * 5);
+tufts.name = 'grassTufts';
+{
+  const tint = new THREE.Color(); let i = 0;
+  for (const [tx, tz] of TUFT_SPOTS) {
+    for (let b = 0; b < 5; b++) {
+      const a = Math.random() * 6.283, r = Math.random() * 0.14;
+      dummy.position.set(tx + Math.cos(a) * r, 0.15, tz + Math.sin(a) * r);
+      dummy.rotation.set(THREE.MathUtils.randFloatSpread(0.5), Math.random() * 6.283, THREE.MathUtils.randFloatSpread(0.5));
+      dummy.scale.set(1, 0.75 + Math.random() * 0.6, 1);
+      dummy.updateMatrix();
+      tufts.setMatrixAt(i, dummy.matrix);
+      tint.copy(LEAF_TINTS[(Math.random() * LEAF_TINTS.length) | 0]);
+      tufts.setColorAt(i, tint); i++;
+    }
+  }
+  tufts.count = i;
+}
+tufts.castShadow = tufts.receiveShadow = true;
+land.add(tufts); instanced.push(tufts);
+
+/* 6d. 3 small rocks near the path edges (few enough to bake, not instance) */
+const rockGeo = new THREE.IcosahedronGeometry(0.17, 0);
+[[1.95, 3.70, 1.0], [-1.35, 3.05, 0.7], [1.20, 2.05, 0.85]].forEach(([x, z, s], i) => {
+  const r = put(land, rockGeo, M.stoneDk, x, 0.055, z, 0.3 * i, i * 1.3, 0.2 * i);
+  r.scale.set(s * 1.15, s * 0.6, s);
+});
+
+/* ==========================================================================
+   SECTION 7 — VEGETATION
+   ========================================================================== */
+const tree = new THREE.Group(); tree.name = 'tree'; tree.position.set(-3.45, 0, -2.15); land.add(tree);
+put(tree, new THREE.CylinderGeometry(0.13, 0.24, 1.15, 6), M.trunk, 0, 0.575, 0);      // tapered: top < bottom
+put(tree, new THREE.CylinderGeometry(0.06, 0.11, 0.55, 5), M.trunk, 0.22, 1.20, 0.05, 0, 0, -0.6);
+[[0.95, -0.12, 1.80,  0.05], [0.74, 0.56, 2.20, -0.22], [0.64, -0.46, 2.42, 0.16]].forEach(([r, ox, oy, oz], i) => {
+  const f = put(tree, new THREE.IcosahedronGeometry(r, 0), M.leaf, ox, oy, oz, i * 0.5, i * 0.9, i * 0.4);
+  f.userData.tint = LEAF_TINTS[i % LEAF_TINTS.length];
+  f.scale.set(1, 0.88, 1);
+});
+
+// bushes by the house
+[[2.32, 0.30, 1.45, 0.44], [2.86, 0.24, 0.72, 0.34], [-2.55, 0.26, 1.75, 0.38]].forEach(([x, y, z, r], i) => {
+  const b = put(land, new THREE.IcosahedronGeometry(r, 0), M.leaf, x, y, z, i, i * 1.7, 0);
+  b.userData.tint = LEAF_TINTS[(i + 1) % LEAF_TINTS.length];
+});
+
+/* 7b. picket fence along hex edge 0-1, hedge along hex edge 4-5 (instanced) */
+function edgeFrame(i, j, inset) {
+  const a = hexVert(i), b = hexVert(j);
+  const mid = a.clone().add(b).multiplyScalar(0.5);
+  const inward = mid.clone().setY(0).normalize().multiplyScalar(-inset);
+  const dir = b.clone().sub(a);
+  return { a: a.clone().add(inward), b: b.clone().add(inward), len: dir.length(),
+           ry: Math.atan2(-dir.z, dir.x) };            // rotation.y maps local +X -> (cos, -sin)
+}
+
+const fenceE = edgeFrame(0, 1, 0.45);
+{
+  const N = 15, picket = box(0.10, 0.62, 0.07);
+  const pickets = new THREE.InstancedMesh(picket, M.woodLt, N);
+  pickets.name = 'fencePickets';
+  for (let i = 0; i < N; i++) {
+    const t = 0.06 + (i / (N - 1)) * 0.88;
+    const p = fenceE.a.clone().lerp(fenceE.b, t);
+    dummy.position.set(p.x, 0.31, p.z);
+    dummy.rotation.set(0, fenceE.ry + THREE.MathUtils.randFloatSpread(0.06), 0);
+    dummy.scale.set(1, 0.94 + Math.random() * 0.12, 1);
+    dummy.updateMatrix(); pickets.setMatrixAt(i, dummy.matrix);
+  }
+  pickets.castShadow = pickets.receiveShadow = true;
+  land.add(pickets); instanced.push(pickets);
+
+  const mid = fenceE.a.clone().lerp(fenceE.b, 0.5);
+  for (const y of [0.20, 0.44]) {
+    put(land, box(fenceE.len * 0.90, 0.07, 0.05), M.woodLt, mid.x, y, mid.z, 0, fenceE.ry, 0);
+  }
+  for (const t of [0.05, 0.5, 0.95]) {
+    const p = fenceE.a.clone().lerp(fenceE.b, t);
+    put(land, box(0.14, 0.80, 0.14), M.woodMid, p.x, 0.40, p.z, 0, fenceE.ry, 0);
+  }
+}
+
+const hedgeE = edgeFrame(4, 5, 0.50);
+{
+  const N = 18;
+  const hedge = new THREE.InstancedMesh(instColors(new THREE.IcosahedronGeometry(0.34, 0)), M.leaf, N);
+  hedge.name = 'hedge';
+  const tint = new THREE.Color();
+  for (let i = 0; i < N; i++) {
+    const t = 0.04 + (i / (N - 1)) * 0.92;
+    const p = hedgeE.a.clone().lerp(hedgeE.b, t);
+    dummy.position.set(p.x + THREE.MathUtils.randFloatSpread(0.10), 0.22 + THREE.MathUtils.randFloatSpread(0.06),
+                       p.z + THREE.MathUtils.randFloatSpread(0.10));
+    dummy.rotation.set(Math.random(), Math.random() * 6.283, Math.random());
+    dummy.scale.set(1.05 + Math.random() * 0.2, 0.80 + Math.random() * 0.2, 1.05 + Math.random() * 0.2);
+    dummy.updateMatrix(); hedge.setMatrixAt(i, dummy.matrix);
+    tint.copy(LEAF_TINTS[(Math.random() * LEAF_TINTS.length) | 0]);
+    hedge.setColorAt(i, tint);
+  }
+  hedge.castShadow = hedge.receiveShadow = true;
+  land.add(hedge); instanced.push(hedge);
+}
+
+/* ==========================================================================
+   SECTION 8 — PARKED SEDAN
+   Two lofted shells (lower tub + greenhouse) give real double curvature —
+   tapered nose/tail, crowned bonnet, tumblehome, raked screens — and the glass
+   is flush-mounted panes laid on the greenhouse surface, so the roof, A/B/C
+   pillars and door frames are the shell showing between them.
+   Local space: +X = nose, +Z = kerb side, y = 0 is the tyre contact patch.
+   ========================================================================== */
+const CAR_POS = [3.05, 0, -0.90];          // right-hand side yard, clear of the 0.5 eave
+const CAR_YAW = -Math.PI / 2 + 0.09;       // nose out toward the lane (+Z), slightly cocked
+
+const car = new THREE.Group(); car.name = 'car';
+car.position.set(...CAR_POS); car.rotation.y = CAR_YAW; land.add(car);
+
+// gravel/dirt standing patch so it isn't parked on lawn
+const pad = put(land, new THREE.CylinderGeometry(1.0, 0.94, 0.05, 7), M.dirt, CAR_POS[0], 0.012, CAR_POS[2], 0, 0.4, 0);
+pad.scale.set(0.72, 1, 1.48); pad.name = 'carPad';
+
+/* 8a. lower body: x from tail (-1.18) to nose (+1.18) */
+const TUB = [
+  { x: -1.18, y0: 0.285, y1: 0.575, w: 0.415, top: 0.90, n: 5 },   // tail panel
+  { x: -1.10, y0: 0.240, y1: 0.600, w: 0.455, top: 0.94, n: 6 },
+  { x: -0.86, y0: 0.215, y1: 0.615, w: 0.478, top: 0.97, n: 7 },   // boot lid
+  { x: -0.58, y0: 0.205, y1: 0.628, w: 0.487, top: 0.98, n: 7 },
+  { x: -0.10, y0: 0.200, y1: 0.635, w: 0.490, top: 0.99, n: 7 },   // waist, widest
+  { x:  0.34, y0: 0.200, y1: 0.625, w: 0.487, top: 0.98, n: 7 },   // cowl
+  { x:  0.52, y0: 0.205, y1: 0.600, w: 0.478, top: 0.97, n: 7 },
+  { x:  0.86, y0: 0.215, y1: 0.565, w: 0.468, top: 0.96, n: 6 },   // bonnet
+  { x:  1.08, y0: 0.235, y1: 0.535, w: 0.440, top: 0.92, n: 5 },
+  { x:  1.18, y0: 0.270, y1: 0.500, w: 0.400, top: 0.88, n: 4 }    // nose
+];
+put(car, loftGeo(TUB), M.carPaint).name = 'carBody';
+
+/* 8b. greenhouse — ONE opaque shell, so the roof, A/B/C pillars and the door
+       frames are real sheet metal; the windows are flush glazing panes laid on
+       that shell's own surface. Roofline is near-flat (0.858 -> 0.866 crown),
+       screen rakes come straight out of the station table. */
+const CABIN = [
+  { x: -0.815, y0: 0.40, y1: 0.624, w: 0.412, top: 0.97, n: 8 },   // backlight base (deck)
+  { x: -0.700, y0: 0.40, y1: 0.730, w: 0.418, top: 0.95, n: 8 },
+  { x: -0.545, y0: 0.40, y1: 0.832, w: 0.423, top: 0.94, n: 8 },   // backlight top
+  { x: -0.420, y0: 0.40, y1: 0.859, w: 0.428, top: 0.94, n: 8 },
+  { x: -0.150, y0: 0.40, y1: 0.866, w: 0.431, top: 0.94, n: 8 },   // roof crown
+  { x:  0.075, y0: 0.40, y1: 0.858, w: 0.433, top: 0.94, n: 8 },   // header
+  { x:  0.250, y0: 0.40, y1: 0.745, w: 0.438, top: 0.95, n: 8 },
+  { x:  0.440, y0: 0.40, y1: 0.628, w: 0.442, top: 0.97, n: 8 }    // screen base (cowl)
+];
+put(car, loftGeo(CABIN), M.carPaint).name = 'carCabin';
+
+const GOFF = 0.012;                          // flush-glazing stand-off
+const Y_BELT = 0.635, Y_HEAD = 0.815;        // side-glass sill / header line
+
+/** raked screen laid on the shell between two centreline hard points */
+function screen(x0, y0, x1, y1, halfLo, halfHi, xs, name) {
+  const eY = new THREE.Vector3(x1 - x0, y1 - y0, 0), L = eY.length(); eY.normalize();
+  const eX = new THREE.Vector3(0, 0, xs);    // sign picked so eX x eY faces outward
+  put(car, paneGeo([[-halfLo, 0.015], [halfLo, 0.015], [halfHi, L - 0.015], [-halfHi, L - 0.015]],
+                   0.018, new THREE.Vector3(x0, y0, 0), eX, eY, GOFF), M.carGlass).name = name;
+  return { eX, eY, base: new THREE.Vector3(x0, y0, 0) };
+}
+const WS = screen(0.440, 0.628, 0.075, 0.858, 0.310, 0.285, -1, 'windscreen');
+screen(-0.815, 0.624, -0.545, 0.832, 0.300, 0.278, 1, 'backlight');
+
+// door glazing: front pane's leading edge is parallel to the A-pillar rake,
+// rear pane's trailing edge to the C-pillar; the gap between them is the B-pillar
+for (const sz of [1, -1]) {
+  for (const [poly, xm, name] of [
+    [[[0.300, 0], [0.045, 1], [-0.135, 1], [-0.135, 0]],   0.05, 'glassDoorFront'],
+    [[[-0.075, 0], [-0.075, 1], [-0.480, 1], [-0.645, 0]], -0.35, 'glassDoorRear']
+  ]) {
+    const zb = loftZ(CABIN, xm, Y_BELT), zt = loftZ(CABIN, xm, Y_HEAD);
+    const lean = Math.atan2(zb - zt, Y_HEAD - Y_BELT);           // tumblehome of this pane
+    const L = (Y_HEAD - Y_BELT) / Math.cos(lean);
+    put(car, paneGeo(poly.map(([u, v]) => [u * sz, v * L]), 0.018,
+                     new THREE.Vector3(0, Y_BELT, sz * zb),
+                     new THREE.Vector3(sz, 0, 0),
+                     new THREE.Vector3(0, Math.cos(lean), -sz * Math.sin(lean)), GOFF),
+        M.carGlass).name = name;
+  }
+}
+
+// wipers: built in the windscreen's own frame, so they lie on the glass
+for (const sz of [1, -1]) {
+  const eZ = new THREE.Vector3().crossVectors(WS.eX, WS.eY);
+  const f = new THREE.Group(); f.name = 'wiper';
+  f.position.copy(WS.base).addScaledVector(eZ, GOFF + 0.016).addScaledVector(WS.eY, 0.050);
+  f.position.z += sz * 0.150;
+  f.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(WS.eX, WS.eY, eZ));
+  car.add(f);
+  const arm = new THREE.Group();                       // spin inside the glass plane
+  arm.rotation.z = sz > 0 ? 1.15 : Math.PI - 1.15;     // parked, pointing up-inboard
+  f.add(arm);
+  put(arm, box(0.230, 0.012, 0.014), M.rubber, 0.095, 0, 0);
+  put(arm, box(0.190, 0.020, 0.010), M.rubber, 0.115, 0.015, 0);
+  put(arm, box(0.030, 0.022, 0.026), M.metal,  -0.020, 0, -0.006);
+}
+
+/* 8c. wheels: faceted torus tyre + chrome rim/spokes + dark arch lip */
+const tyreGeo  = new THREE.TorusGeometry(0.195, 0.056, 6, 14);       // outer R 0.251
+const rimGeo   = new THREE.CylinderGeometry(0.152, 0.152, 0.105, 10);
+const hubGeo   = new THREE.CylinderGeometry(0.052, 0.052, 0.125, 8);
+const spokeGeo = box(0.026, 0.265, 0.035);
+const drumGeo  = new THREE.CylinderGeometry(0.150, 0.150, 0.02, 10);
+const archGeo  = new THREE.TorusGeometry(0.285, 0.032, 4, 9, Math.PI);
+for (const wx of [0.73, -0.74]) for (const sz of [1, -1]) {
+  const wz = sz * 0.452, wy = 0.25;                                  // tyre bottom lands on y=0
+  put(car, tyreGeo, M.rubber, wx, wy, wz);
+  put(car, rimGeo,  M.chrome, wx, wy, wz, Math.PI / 2);
+  put(car, hubGeo,  M.chrome, wx, wy, wz, Math.PI / 2);
+  for (let k = 0; k < 4; k++) put(car, spokeGeo, M.chrome, wx, wy, wz, 0, 0, k * Math.PI / 4);
+  put(car, drumGeo, M.rubber, wx, wy, wz - sz * 0.05, Math.PI / 2);  // blanks off the rim hole
+  put(car, archGeo, M.rubber, wx, wy, sz * 0.498);                   // arch lip, proud of the flank
+}
+
+/* 8d. nose: chrome grille + recessed slats, headlamps, wrap bumper, valance */
+put(car, box(0.06, 0.155, 0.405), M.rubber, 1.185, 0.425, 0).name = 'grilleRecess';
+for (const gy of [0.378, 0.425, 0.472]) put(car, box(0.024, 0.024, 0.375), M.chrome, 1.222, gy, 0);
+put(car, frameGeo(0.465, 0.205, 0.400, 0.150, 0.09), M.chrome, 1.200, 0.425, 0, 0, Math.PI / 2)
+  .name = 'grilleSurround';
+
+for (const sz of [1, -1]) {
+  const lamp = put(car, new THREE.SphereGeometry(0.085, 6, 4), M.lampLens, 1.185, 0.455, sz * 0.275);
+  lamp.scale.set(0.45, 0.80, 1.0); lamp.name = 'headLamp';
+  put(car, new THREE.TorusGeometry(0.076, 0.016, 4, 10), M.chrome, 1.180, 0.455, sz * 0.275, 0, Math.PI / 2);
+}
+put(car, sweep(0.12, 0.085, [                                        // front bumper follows the nose
+  [0.90, 0.315,  0.472], [1.06, 0.315,  0.435], [1.155, 0.315,  0.300], [1.205, 0.315,  0.100],
+  [1.205, 0.315, -0.100], [1.155, 0.315, -0.300], [1.06, 0.315, -0.435], [0.90, 0.315, -0.472]
+]), M.chrome).name = 'bumperFront';
+put(car, box(0.06, 0.070, 0.460), M.rubber, 1.140, 0.225, 0).name = 'valanceFront';
+put(car, box(0.02, 0.075, 0.190), M.trim, 1.253, 0.315, 0).name = 'plateFront';
+
+/* 8e. tail: lamp clusters, wrap bumper, exhaust, plate */
+for (const sz of [1, -1]) {
+  put(car, box(0.045, 0.100, 0.220), M.tailLens, -1.190, 0.455, sz * 0.235).name = 'tailLamp';
+  put(car, frameGeo(0.250, 0.130, 0.220, 0.100, 0.05), M.chrome, -1.192, 0.455, sz * 0.235, 0, Math.PI / 2);
+  put(car, box(0.048, 0.035, 0.060), M.trim, -1.192, 0.455, sz * 0.120);        // reverse lamp
+}
+put(car, sweep(0.12, 0.085, [
+  [-0.90, 0.325,  0.468], [-1.03, 0.325,  0.440], [-1.135, 0.325,  0.310], [-1.200, 0.325,  0.100],
+  [-1.200, 0.325, -0.100], [-1.135, 0.325, -0.310], [-1.03, 0.325, -0.440], [-0.90, 0.325, -0.468]
+]), M.chrome).name = 'bumperRear';
+put(car, box(0.06, 0.070, 0.440), M.rubber, -1.150, 0.235, 0).name = 'valanceRear';
+put(car, box(0.02, 0.075, 0.190), M.trim, -1.248, 0.325, 0).name = 'plateRear';
+put(car, new THREE.CylinderGeometry(0.032, 0.032, 0.14, 8), M.chrome, -1.235, 0.230, -0.280, 0, 0, Math.PI / 2)
+  .name = 'exhaust';
+
+/* 8f. flanks: waist moulding, rubbing strip, door shuts, handles, mirrors.
+       Every one of these is positioned by loftZ(), i.e. measured off the real
+       body surface, so nothing floats above the flank or sinks into it. */
+const flank = (x, y, sz, out = 0.004) => [x, y, sz * (loftZ(TUB, x, y) + out)];
+for (const sz of [1, -1]) {
+  put(car, sweep(0.026, 0.045, [flank(0.430, 0.616, sz), flank(0.150, 0.620, sz),
+                                flank(-0.300, 0.620, sz), flank(-0.760, 0.612, sz)], 8), M.chrome);
+  put(car, sweep(0.052, 0.042, [flank(0.430, 0.340, sz), flank(0.150, 0.340, sz),
+                                flank(-0.150, 0.340, sz), flank(-0.450, 0.340, sz)], 8), M.rubber);
+  // door shuts — front door leading edge, centre shut under the B-pillar,
+  // rear door trailing edge under the C-pillar (they line up with the glazing)
+  for (const dx of [0.440, -0.105, -0.665])
+    put(car, sweep(0.014, 0.010, [flank(dx, 0.300, sz), flank(dx, 0.420, sz),
+                                  flank(dx, 0.530, sz), flank(dx, 0.608, sz)], 6), M.rubber);
+  // handles: dark recess pocket + chrome pull, just under the waist
+  for (const dx of [0.150, -0.360]) {
+    const [hx, hy, hz] = flank(dx, 0.558, sz, 0.001);
+    put(car, box(0.100, 0.038, 0.014), M.rubber, hx, hy, hz);
+    put(car, box(0.078, 0.017, 0.026), M.chrome, hx, hy + 0.005, hz + sz * 0.009);
+  }
+  // door mirror: teardrop shell on a short sail, glass facing aft
+  const mir = new THREE.Group(); mir.name = 'mirror';
+  const [mx, , mz] = flank(0.300, 0.600, sz, 0.070);
+  mir.position.set(mx, 0.675, mz); mir.rotation.y = -sz * 0.14;
+  car.add(mir);
+  put(mir, loftGeo([
+    { x: -0.050, y0: -0.026, y1: 0.026, w: 0.048, top: 0.92, n: 6 },
+    { x:  0.005, y0: -0.030, y1: 0.030, w: 0.052, top: 0.90, n: 7 },
+    { x:  0.048, y0: -0.020, y1: 0.020, w: 0.036, top: 0.85, n: 4 }
+  ], 12), M.carPaint).name = 'mirrorShell';
+  put(mir, box(0.008, 0.044, 0.082), M.carGlass, -0.052, 0, 0);
+  put(mir, box(0.058, 0.032, 0.075), M.carPaint, 0.010, -0.038, -sz * 0.042);   // sail/stem
+}
+put(car, new THREE.CylinderGeometry(0.010, 0.006, 0.28, 5), M.rubber, -0.560, 0.965, 0.270, 0, 0, -0.12)
+  .name = 'antenna';
+
+/* ==========================================================================
+   BAKE  (spec §10)
+   ========================================================================== */
+
+const bucketCount = bake(diorama);
+diorama.add(smoke);                       // added after bake so it is not merged
+
+/* ==========================================================================
+   SECTION 9 — LIGHTING
+   ========================================================================== */
+scene.add(new THREE.AmbientLight(0xfff2e0, 1.55));
+
+const sun = new THREE.DirectionalLight(0xffe9cc, 2.75);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);                       // spec §9
+sun.shadow.bias = -0.0006;
+sun.shadow.normalBias = 0.022;
+scene.add(sun, sun.target);
+
+// Fit the shadow frustum tightly to the model bounds. The diorama spins, so we
+// fit to its bounding SPHERE — the tightest frustum that stays valid at every yaw.
+const bounds = new THREE.Box3().setFromObject(diorama);
+const sphere = bounds.getBoundingSphere(new THREE.Sphere());
+{
+  const R = sphere.radius, dist = R * 2.2;
+  const dir = new THREE.Vector3(0.62, 0.72, 0.32).normalize();
+  sun.target.position.copy(sphere.center);
+  sun.position.copy(sphere.center).addScaledVector(dir, dist);
+  const c = sun.shadow.camera;
+  c.left = -R; c.right = R; c.top = R; c.bottom = -R;
+  c.near = dist - R * 1.05; c.far = dist + R * 1.05;
+  c.updateProjectionMatrix();
+}
+
+// secondary low-intensity cool-blue fill from the opposite side
+const fill = new THREE.DirectionalLight(0x9dc0ff, 0.85);
+fill.position.copy(sphere.center).add(new THREE.Vector3(-7.5, 4.2, -6.0));
+fill.target.position.copy(sphere.center);
+scene.add(fill, fill.target);
+
+/* ==========================================================================
+   RESIZE / LOOP
+   ========================================================================== */
+function pxPerUnit() {
+  return (window.innerHeight * renderer.getPixelRatio()) / (viewSize * 2);
+}
+smokeMat.uniforms.uPx.value = pxPerUnit();
+
+window.addEventListener('resize', () => {
+  aspect = window.innerWidth / window.innerHeight;
+  camera.left = -viewSize * aspect; camera.right = viewSize * aspect;
+  camera.top = viewSize; camera.bottom = -viewSize;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  smokeMat.uniforms.uPx.value = pxPerUnit();
+});
+
+const clock = new THREE.Clock();
+const hud = document.getElementById('hud');
+let reported = false;
+
+function animate() {
+  requestAnimationFrame(animate);
+  const dt = Math.min(clock.getDelta(), 0.05);
+  diorama.rotation.y += dt * 0.14;
+  updateSmoke(dt);
+  renderer.render(scene, camera);
+
+  if (!reported) {
+    reported = true;
+    let objects = 0;
+    scene.traverse(o => { if (o.isMesh || o.isPoints) objects++; });
+    const msg =
+      `renderable objects (scene draw calls) : ${objects}\n` +
+      `  merged material buckets            : ${bucketCount}\n` +
+      `  InstancedMesh                      : ${instanced.length}  (${instanced.map(m => m.name + ':' + m.count).join(', ')})\n` +
+      `renderer.info.render.calls           : ${renderer.info.render.calls}  (incl. shadow + transmission pre-passes)\n` +
+      `triangles                            : ${renderer.info.render.triangles}\n` +
+      `shadow frustum half-extent           : ${sphere.radius.toFixed(2)}`;
+    hud.textContent = msg;
+    console.log(msg);
+  }
+}
+animate();
+</script>
+</body>
+</html>
